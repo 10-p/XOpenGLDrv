@@ -38,6 +38,10 @@ void UXOpenGLRenderDevice::DrawTile(FSceneNode* Frame, FTextureInfo& Info, FLOAT
 #endif
 	DWORD DrawFlags = ShaderDrawFlags::DF_None;
 	DWORD NextPolyFlags = GetPolyFlagsAndDrawFlags(PolyFlags, DrawFlags, TRUE);
+#if XOGL_UE1_V400
+	// v400's Render leaves it to the device that a solid tile writes depth: a sprite covers what is behind it.
+	PolyFlags |= NextPolyFlags & PF_Occlude;
+#endif
 	DrawFlags |= ShaderDrawFlags::DF_DiffuseTexture;
 	PolyFlags &= ~(PF_RenderHint | PF_Unlit); // Using PF_RenderHint internally for CW/CCW switch.
 

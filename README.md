@@ -74,6 +74,8 @@ The branch adds:
   uniform blocks and samplers bound, and are discarded when a setting that is written into the shader source changes
   (`DetailMax`, `ParallaxVersion`). OpenGL Core only, and not on the v400-family engines, which leave it to the GL
   driver's own cache.
+* **Solid tiles write depth** on v400's render interface, whose Render leaves that to the device: a sprite covers what is
+  behind it, whatever is drawn first.
 * **Changed texture coordinates**: what a texture's modifier does to the coordinates is applied to the vertices the
   driver writes, never to the engine's own (`XOGL_TRANSFORM_TEXELS`, `XOGL_TRANSFORM_UV`); an engine that gives it as a
   matrix (`XOGL_UV_MATRIX`) has it on BSP surfaces too, in the vertex shader.
