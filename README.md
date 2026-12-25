@@ -64,8 +64,8 @@ The branch adds:
 * **Shader variants without a stall**: OldUnreal's shaders are specialized by a surface's texture layers and poly
   flags, each variant built at the first draw that asks for it. Here a build has two halves: the first hands the
   driver the sources and the link and asks for no result, the second waits for it. The variants most maps need are
-  started with the device, so a driver that compiles on its own threads (a browser's too) has them ready when they
-  are drawn. Flags no compiled feature reads (`PF_Translucent` without distance fog, `PF_Unlit` without bump maps)
+  started with the device, so a driver that compiles on its own threads (a browser's too) works on them side by
+  side, and are finished while a level comes up, not at their first draw. Flags no compiled feature reads (`PF_Translucent` without distance fog, `PF_Unlit` without bump maps)
   make no variant of their own. The variants work the same on every profile.
 * **Shader cache**: the programs of the last run (`UseShaderCache`) are kept for this one, get their
   uniform blocks and samplers bound, and are discarded when a setting that is written into the shader source changes

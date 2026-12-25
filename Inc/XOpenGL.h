@@ -1284,13 +1284,20 @@ class UXOpenGLRenderDevice : public URenderDevice
 			FirstUnbufferedElemIndex = NextElemIndex;
 		}
 
-		// Unmaps and deallocates the buffer
-		void DeleteBuffer()
+		// Unmaps and deallocates the buffer. Without a GL context (@HaveContext) only our own memory is left to free.
+		void DeleteBuffer(bool HaveContext = true)
 		{
-			if (bPersistentBuffer)
+			if (!HaveContext)
 			{
-				GLint IsMapped;
-				glGetNamedBufferParameteriv(BufferObjectName, GL_BUFFER_MAPPED, &IsMapped);
+				BufferObjectName = VaoObjectName = 0;
+				if (!bPersistentBuffer)
+					delete[] Buffer;
+			}
+			else if (bPersistentBuffer)
+			{
+				GLint IsMapped = GL_FALSE;
+				if (BufferObjectName)
+					glGetNamedBufferParameteriv(BufferObjectName, GL_BUFFER_MAPPED, &IsMapped);
 				if (IsMapped == GL_TRUE)
 					glUnmapNamedBuffer(BufferObjectName);
 			}
@@ -2494,6 +2501,11 @@ class UXOpenGLRenderDevice : public URenderDevice
 	void ResetShaders();
 	void RecompileShaders();
 	void InitShaders();
+
+	// Finishes the specializations RecompileShaders started, while a level comes up: a browser does part of a program's
+	// build when it is asked for the result, which is a hitch at a surface's first draw.
+	void FinishShaders();
+	bool ShadersToFinish{};
 
 	// What a cached program must have been built with (see ShaderProgram.cpp)
 	FString GetShaderCacheKey() const;

@@ -750,9 +750,26 @@ void UXOpenGLRenderDevice::RecompileShaders()
 	for (const auto Shader : Shaders)
 		if (Shader)
 			Shader->StartCommonSpecializations(Options);
+	ShadersToFinish = true;
 	for (const auto Shader : Shaders)
 		if (Shader && !Shader->CurrentSpecialization)
 			Shader->SelectSpecialization(Options);
+}
+
+void UXOpenGLRenderDevice::FinishShaders()
+{
+	if (!ShadersToFinish)
+		return;
+	ShadersToFinish = false;
+
+	for (const auto Shader : Shaders)
+	{
+		if (!Shader)
+			continue;
+		for (TOpenGLMap<DWORD, CompiledShader*>::TIterator It(Shader->SpecializationCache); It; ++It)
+			if (!It.Value()->Finished)
+				Shader->FinishSpecialization(It.Value());
+	}
 }
 
 //

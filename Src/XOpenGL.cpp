@@ -1597,6 +1597,10 @@ void UXOpenGLRenderDevice::Flush(UBOOL AllowPrecache)
 
 	SetProgram(No_Prog);
 
+	// A level comes up. With no program active, so the ones bound in there disturb no draw.
+	if (AllowPrecache)
+		FinishShaders();
+
 	SwapControl();
 
 	if (DistanceFogBuffer.Buffer)
@@ -2936,7 +2940,11 @@ void UXOpenGLRenderDevice::PrecacheTexture(FTextureInfo& Info, DWORD PolyFlags)
 	// program is taken for the upload.
 	const bool NoProgram = ActiveProgram <= No_Prog;
 	if (NoProgram)
+	{
+		// The first level's textures come here before its first frame of play, after the device's shaders were started
+		FinishShaders();
 		SetProgram(Tile_Prog);
+	}
 	SetTexture(DiffuseTextureIndex, Info, PolyFlags, 0.0);
 	if (NoProgram)
 		SetProgram(No_Prog);
@@ -2954,14 +2962,6 @@ void UXOpenGLRenderDevice::Exit()
 	debugf(TEXT("XOpenGL: Exit"));
 	DeviceInfoLogged = 1;
 
-
-#if XOGL_UE1_V4XX
-	// The context is the windowing driver's and still there when the process exits: everything is given back to it.
-	const UBOOL CleanUp = TRUE;
-#else
-	const UBOOL CleanUp = !GIsRequestingExit;
-#endif
-
 	// stijn: Viewport switching in the renderer can make us call
 	// RenDev->Exit outside of Lock/Unlock.  That means we need to
 	// explicitly make our context current here. Otherwise, We will happily
@@ -2969,11 +2969,18 @@ void UXOpenGLRenderDevice::Exit()
 	MakeCurrent();
 
 #if SDLBUILD
-	// At the end of the process the window may be gone already, and the context with it
-	const bool HaveContext = XOpenGLGetCurrentContext() == glContext;
+	// At the end of the process the window can be gone already (HP2), with the context and the GL library: no GL call then
+	const bool HaveContext = glContext && XOpenGLGetCurrentContext() == glContext;
 #else
 	const bool HaveContext = true;
 #endif
+#if XOGL_UE1_V4XX
+	// The context is the windowing driver's: everything is given back to it, also when the process exits
+	const bool CleanUp = HaveContext;
+#else
+	const bool CleanUp = HaveContext && !GIsRequestingExit;
+#endif
+
 	if (GIsRequestingExit && HaveContext)
 		SaveShaderCache();
 
@@ -3000,6 +3007,14 @@ void UXOpenGLRenderDevice::Exit()
 		GlobalClipPlaneBuffer.DeleteBuffer();
 		EditorStateBuffer.DeleteBuffer();
 		DistanceFogBuffer.DeleteBuffer();
+	}
+	else if (!HaveContext)
+	{
+		FrameStateBuffer.DeleteBuffer(false);
+		LightInfoBuffer.DeleteBuffer(false);
+		GlobalClipPlaneBuffer.DeleteBuffer(false);
+		EditorStateBuffer.DeleteBuffer(false);
+		DistanceFogBuffer.DeleteBuffer(false);
 	}
 
 #if XOPENGL_TRANSCODE
