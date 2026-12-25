@@ -24,13 +24,19 @@ using std::isfinite;
 #endif
 #include "Engine.h"
 
-// Engine gates, both 0 on every other engine:
-//  * XOGL_UE1_V4XX: a UE1 v400-family engine without the OldUnreal extensions (UT99 v400, HP2 433):
+// Engine gates, 0 on every other engine:
+//  * XOGL_UE1_V400: v400's Core and render interface: UT99 v400, and Unreal 226 on v400's source.
+//  * XOGL_UE1_V4XX: a UE1 v400-family engine without the OldUnreal extensions (V400, HP2 433):
 //    Core/TCHAR/TArray shims, the windowing driver's GL context, gamma defaults.
 //  * XOGL_HP2: Harry Potter and the Chamber of Secrets (UE1 build 433): its render-device interface
 //    (5-argument DrawComplexSurface, MaxVertices, DrawTriangles) and its blend semantics (Lumos
 //    cAlpha, vertex alpha, PF_Highlighted|PF_Translucent straight alpha).
-#if ENGINE_VERSION==400 || ENGINE_VERSION==433
+#if ENGINE_VERSION==400 || ENGINE_VERSION==226
+#define XOGL_UE1_V400 1
+#else
+#define XOGL_UE1_V400 0
+#endif
+#if XOGL_UE1_V400 || ENGINE_VERSION==433
 #define XOGL_UE1_V4XX 1
 #else
 #define XOGL_UE1_V4XX 0
@@ -51,7 +57,7 @@ using std::isfinite;
 #include "RenderPrivate.h"
 // UE1 v400 has no public Render.h; FSceneNode, FSurfaceInfo, FSavedPoly, FTransTexture and the other
 // renderer types are in RenderPrivate.h.
-#elif ENGINE_VERSION==400
+#elif XOGL_UE1_V400
 #include "RenderPrivate.h"
 // 433 has no RenderPrivate.h; its renderer header is Render.h (which also includes Core's UnStat.h).
 // 433's UnRender.h is include-guarded, so the include below is harmless.
@@ -59,7 +65,7 @@ using std::isfinite;
 #include "Render.h"
 #endif
 // v400's RenderPrivate.h already includes UnRender.h, which has no include guard.
-#if ENGINE_VERSION!=400
+#if !XOGL_UE1_V400
 #include "UnRender.h"
 #endif
 

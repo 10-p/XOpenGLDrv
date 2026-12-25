@@ -185,7 +185,7 @@ enum ERenderZTest
 
 // UE1 v400 has no PF_AlphaBlend (the 469 value 0x20000 is v400's PF_CloudWavy): it is 0, so the
 // alpha-blend branches are inert and PF_Translucent/Modulated/Masked keep the classic UE1 blending.
-#if ENGINE_VERSION==400
+#if XOGL_UE1_V400
 #ifndef PF_AlphaBlend
 #define PF_AlphaBlend 0
 #endif

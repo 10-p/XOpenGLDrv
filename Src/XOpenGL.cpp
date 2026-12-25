@@ -1759,7 +1759,7 @@ void UXOpenGLRenderDevice::SetSceneNode(FSceneNode* Frame)
 		if (!Actor->bStatic && Actor->bMovable && !HWLighting)
 			continue;
 
-#if (ENGINE_VERSION>=430 && ENGINE_VERSION<1100) || ENGINE_VERSION==400 // v400 has the UT99 light fields (FPlane.X/Y/Z, Region.ZoneNumber)
+#if (ENGINE_VERSION>=430 && ENGINE_VERSION<1100) || XOGL_UE1_V400 // v400 has the UT99 light fields (FPlane.X/Y/Z, Region.ZoneNumber)
 		LightList.AddItem(Actor);
 #else
 		if (Actor->NormalLightRadius) //for normal mapping only add lights with normallightradius set. Needs performance tests if not.
@@ -1776,7 +1776,7 @@ void UXOpenGLRenderDevice::SetSceneNode(FSceneNode* Frame)
 
 		FPlane RGBColor = FGetHSV(Actor->LightHue, Actor->LightSaturation, Actor->LightBrightness);
 
-#if (ENGINE_VERSION>=430 && ENGINE_VERSION<1100) || ENGINE_VERSION==400 // v400 has the UT99 light fields (FPlane.X/Y/Z, Region.ZoneNumber)
+#if (ENGINE_VERSION>=430 && ENGINE_VERSION<1100) || XOGL_UE1_V400 // v400 has the UT99 light fields (FPlane.X/Y/Z, Region.ZoneNumber)
 		LightData->LightData1[i] = glm::vec4(RGBColor.X, RGBColor.Y, RGBColor.Z, Actor->LightCone);
 #else
 		LightData->LightData1[i] = glm::vec4(RGBColor.R, RGBColor.G, RGBColor.B, Actor->LightCone);
@@ -1784,7 +1784,7 @@ void UXOpenGLRenderDevice::SetSceneNode(FSceneNode* Frame)
 		LightData->LightData2[i] = glm::vec4(Actor->LightEffect, Actor->LightPeriod, Actor->LightPhase, Actor->LightRadius);
 		LightData->LightData3[i] = glm::vec4(Actor->LightType, Actor->VolumeBrightness, Actor->VolumeFog, Actor->VolumeRadius);
 		
-#if (ENGINE_VERSION>=430 && ENGINE_VERSION<1100) || ENGINE_VERSION==400 // v400 has the UT99 light fields (FPlane.X/Y/Z, Region.ZoneNumber)
+#if (ENGINE_VERSION>=430 && ENGINE_VERSION<1100) || XOGL_UE1_V400 // v400 has the UT99 light fields (FPlane.X/Y/Z, Region.ZoneNumber)
 		LightData->LightData4[i] = glm::vec4(Actor->WorldLightRadius(), NumLights, (GLfloat)Actor->Region.ZoneNumber, (GLfloat)(Frame->Viewport->Actor ? Frame->Viewport->Actor->Region.ZoneNumber : 0.f));
 		LightData->LightData5[i] = glm::vec4(Actor->LightRadius * 10, 1.0, 0.0, 0.0);
 #else
@@ -3251,7 +3251,7 @@ void UXOpenGLRenderDevice::DrawStats(FSceneNode* Frame)
 	INT CurY = 48;
 	UCanvas* Canvas = Frame->Viewport->Canvas;
 
-#if ENGINE_VERSION<400
+#if ENGINE_VERSION<400 && !XOGL_UE1_V400
 	Canvas->DrawColor = FColor(255, 255, 255);
 #else
 	Canvas->Color = FColor(255, 255, 255);

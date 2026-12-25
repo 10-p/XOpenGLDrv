@@ -22,9 +22,10 @@ engines use XOpenGLDrv as their WebGL 2 and desktop OpenGL 3.3 render device. It
 `SDLBUILD=1 SDL2BUILD=1`.
 
 One branch, `ufront`, serves every engine: Unreal Tournament v400 (`ENGINE_VERSION` 400; engine-ut99 and its
-v436 branch) and Harry Potter and the Chamber of Secrets (UE1 build 433; engine-hp2 and its retail branch).
-`XOGL_UE1_V4XX` (400 or 433) gates every UE1 v4xx adaptation and `XOGL_HP2` the 433 interface; code one engine
-does not use compiles out.
+v436 branch), Unreal 226 (engine-unreal1's `feat/v226-compat`, v400's source with v226's classes) and Harry Potter
+and the Chamber of Secrets (UE1 build 433; engine-hp2 and its retail branch). `XOGL_UE1_V400` (400 or 226) gates
+v400's Core and render interface, `XOGL_UE1_V4XX` (those and 433) every UE1 v4xx adaptation and `XOGL_HP2` the 433
+interface; code one engine does not use compiles out.
 
 The branch adds:
 
