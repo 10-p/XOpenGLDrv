@@ -18,7 +18,7 @@ their patches. For example:
 
 [10-p/XOpenGLDrv](https://github.com/10-p/XOpenGLDrv) carries the changes that let the Unreal-on-the-web
 engines use XOpenGLDrv as their WebGL 2 and desktop OpenGL 3.3 render device. It is based on OldUnreal's
-`master` at "Fix wrong code guards." (`03f7ca2`). The engines fetch the `ufront` branch and build it with
+`master` at "Implemented bindless handle eviction" (`b7d23bd`). The engines fetch the `ufront` branch and build it with
 `SDLBUILD=1 SDL2BUILD=1`.
 
 One branch, `ufront`, serves every engine: Unreal Tournament v400 (`ENGINE_VERSION` 400; engine-ut99 and its
@@ -61,6 +61,15 @@ The branch adds:
   and each draw takes the sampler its flags ask for, as the engines' other render devices filter per draw. A texture
   precached with its own flags is still drawn unsmoothed where a canvas asks for it (`Canvas.bNoSmooth`), such as
   HP2's cut-scene bars: a tile of one black texel whose smoothed sampling blends in the texture's grey last row.
+* **Shader variants without a stall**: OldUnreal's shaders are specialized by a surface's texture layers and poly
+  flags, each variant built at the first draw that asks for it. Here a build has two halves: the first hands the
+  driver the sources and the link and asks for no result, the second waits for it. The variants most maps need are
+  started with the device, so a driver that compiles on its own threads (a browser's too) has them ready when they
+  are drawn. Flags no compiled feature reads (`PF_Translucent` without distance fog, `PF_Unlit` without bump maps)
+  make no variant of their own. The variants work the same on every profile.
+* **The shader cache works**: the programs of the last run (`UseShaderCache`) are kept for this one, get their
+  uniform blocks and samplers bound, and are discarded when a setting that is written into the shader source changes
+  (`DetailMax`, `ParallaxVersion`). OpenGL Core only; the ES profiles leave it to the driver or the browser.
 * **Whole-buffer batches on ES**: on an OpenGL ES context (not on the web) each batch fills the vertex and
   parameter buffers whole and rotates them after the flush, as the macOS and ARM Linux builds do. WebGL refuses a
   draw whose uniform buffer is smaller than its block, so the web build keeps the partial updates.
@@ -87,7 +96,8 @@ The branch adds:
   engine re-creates the device on a fullscreen switch) logs them only with the engine's `-UFRONTLOG`. Errors and
   warnings are always logged.
 * **`SDLBUILD` selects the SDL path**: MinGW Windows builds take the SDL window and context path like
-  Linux and the web; builds without `SDLBUILD` (upstream MSVC) keep the driver's own WGL window.
+  Linux and the web; builds without `SDLBUILD` (upstream MSVC) keep the driver's own WGL window, and only they have
+  the DXGI swap chain (`ReduceMouseLag`), which presents into that window.
 
 The DXT decoder in `Src/decompress.cpp` and `Inc/decompress.h` comes from gl4es (MIT); see LICENSE.md.
 
@@ -137,6 +147,12 @@ section in the game ini. The following settings are currently available:
 * ShareLists [Default: True, Type: Boolean]: Setting this to true allows
   different instances of XOpenGL to share texture resources. This leads to lower
   overall resource consumption in Unreal Editor, but has no effect in-game.
+
+* UseShaderCache [Default: True, Type: Boolean]: If set to true, XOpenGL saves the
+  shader programs it built to XOpenGLShaderCache.dat when the game exits, and
+  loads them at the next start instead of building them again. The file is
+  discarded when the GPU, its driver, XOpenGL, or a setting the shaders depend on
+  changes. Only available with the Core profile and OpenGL 4.1.
 
 * UseBufferInvalidation [Default: False, Type: Boolean]: If set to true, XOpenGL
   will tell the GPU (driver) when it can safely discard the contents of a
@@ -323,6 +339,17 @@ other games:
   rendering throughput and performance, but requires a modern GPU. If the GPU
   does not support SSBOs, XOpenGL will automatically disable this option while
   the game/editor is running.
+
+* UseIndirectDraw [Default: False, Type: Boolean, Supported Games: Unreal 227,
+  Unreal Tournament 469]: If set to true, XOpenGL will put the draw commands
+  themselves into a buffer the GPU reads. Requires UsePersistentBuffers and
+  OpenGL 4.3.
+
+* ReduceMouseLag [Default: False, Type: Boolean, Supported Games: Unreal 227,
+  Unreal Tournament 469]: If set to true, XOpenGL will present through a DXGI
+  swap chain with a queue of one frame. This lowers input latency, but it can
+  lower the frame rate too. Windows only, and only in builds where XOpenGL owns
+  the game window.
 
 * UseLightmapAtlas [Default: True, Type: Boolean, Supported Games: Unreal
   Tournament 469]: If set to true, XOpenGL will ask the rendering subsystem to

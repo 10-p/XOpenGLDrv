@@ -218,9 +218,9 @@ DWORD UXOpenGLRenderDevice::PrepareGouraudCall(FSceneNode* Frame, FTextureInfo& 
 			RequiredOptions.SetOption(ShaderCompilationOptions::OPT_IsModulated);
 		if (DrawFlags & ShaderDrawFlags::DF_RenderFog)
 			RequiredOptions.SetOption(ShaderCompilationOptions::OPT_IsRenderFog);
-		if (DrawFlags & ShaderDrawFlags::DF_Translucent)
+		if ((DrawFlags & ShaderDrawFlags::DF_Translucent) && RendererConfigOptions.HasOption(ShaderCompilationOptions::OPT_DistanceFog)) // see DrawComplexSurface
 			RequiredOptions.SetOption(ShaderCompilationOptions::OPT_IsTranslucent);
-		if (DrawFlags & ShaderDrawFlags::DF_Unlit)
+		if ((DrawFlags & ShaderDrawFlags::DF_Unlit) && RendererConfigOptions.HasOption(ShaderCompilationOptions::OPT_BumpMaps))
 			RequiredOptions.SetOption(ShaderCompilationOptions::OPT_IsUnlit);
 
 		Shader->LastPerDrawSignature = PerDrawSignature;
@@ -738,6 +738,22 @@ UXOpenGLRenderDevice::DrawGouraudProgram::DrawGouraudProgram(const TCHAR* Name, 
 		ShaderCompilationOptions::OPT_Editor |
 		ShaderCompilationOptions::OPT_SimulateMultiPass |
 		ShaderCompilationOptions::OPT_GeometryShaders;
+}
+
+void UXOpenGLRenderDevice::DrawGouraudProgram::StartCommonSpecializations(ShaderCompilationOptions Options)
+{
+	const DWORD Common[] =
+	{
+		ShaderCompilationOptions::OPT_IsMasked,
+		ShaderCompilationOptions::OPT_IsModulated,
+		ShaderCompilationOptions::OPT_IsRenderFog,
+	};
+	for (const DWORD PerDraw : Common)
+	{
+		ShaderCompilationOptions Specialization = Options;
+		Specialization.SetOption(PerDraw);
+		StartSpecialization(Specialization);
+	}
 }
 
 // Builds two VAOs against the same underlying VertBuffer VBO:

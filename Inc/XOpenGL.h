@@ -698,8 +698,10 @@ class UXOpenGLRenderDevice : public URenderDevice
 	static UBOOL DeviceInfoLogged;
 #if XOGL_UE1_V4XX
 	inline bool LogDeviceInfo() const { return !DeviceInfoLogged || GUfrontLog; }
+	inline bool LogEveryShader() const { return GUfrontLog != 0; }
 #else
 	inline bool LogDeviceInfo() const { return true; }
+	inline bool LogEveryShader() const { return true; }
 #endif
 	static BOOL SelectedGLVersion;
 	static INT SelectedMajorVersion;
@@ -1719,6 +1721,7 @@ class UXOpenGLRenderDevice : public URenderDevice
         GLuint FragmentShaderObject{};
         GLuint ShaderProgramObject{};
         FString ShaderName;
+        bool Finished{};	// checked, with its uniform blocks and samplers bound (see ShaderProgram::FinishSpecialization)
     };
 
 	// Common interface for all shaders
@@ -1818,15 +1821,34 @@ class UXOpenGLRenderDevice : public URenderDevice
 		// Emit the shared header for a GLSL shader
 		void EmitGlobals(ShaderCompilationOptions Options, GLuint ShaderType, UXOpenGLRenderDevice* RenDev, FShaderWriterX& Out, bool HaveGeoShader);
 
-		// Compiles one shader function		
-		bool CompileShaderFunction(GLuint ShaderFunctionObject, GLuint FunctionType, ShaderCompilationOptions Options, ShaderWriterFunc Func, bool HaveGeoShader=false);
+		// Writes the GLSL source of one shader function
+		void WriteShaderFunction(FShaderWriterX& Out, GLuint FunctionType, ShaderCompilationOptions Options, ShaderWriterFunc Func, bool HaveGeoShader);
 
-		// Compiles and links an entire shader program
+		// A build has two halves. The first hands the driver every shader function and the link and asks for no result, so
+		// a driver that compiles on threads of its own (WebGL in a browser included) goes on while the game does.
 		// @GeoShaderFunc may be nullptr
-		bool BuildShaderProgram(CompiledShader* Shader, ShaderWriterFunc VertexShaderFunc, ShaderWriterFunc GeoShaderFunc, ShaderWriterFunc FragmentShaderFunc);
+		void StartShaderProgram(CompiledShader* Shader, ShaderWriterFunc VertexShaderFunc, ShaderWriterFunc GeoShaderFunc, ShaderWriterFunc FragmentShaderFunc);
 
-		// Links the shader program after compiling all of its functions
-		bool LinkShaderProgram(GLuint ShaderProgramObject) const;
+		// The second waits for the result, checks and logs it, and deletes the shader objects
+		bool FinishShaderProgram(CompiledShader* Shader);
+		bool CheckShaderFunction(GLuint ShaderFunctionObject, GLuint FunctionType, ShaderCompilationOptions Options, ShaderWriterFunc Func, bool HaveGeoShader);
+		bool CheckShaderProgram(GLuint ShaderProgramObject) const;
+
+		// Starts building the specialization matching @Options unless we have it
+		void StartSpecialization(ShaderCompilationOptions Options);
+
+		// Whether a build without an error is logged: the one a shader starts with, as the device information is
+		inline bool LogBuild() const { return RenDev->LogDeviceInfo() && (!CurrentSpecialization || RenDev->LogEveryShader()); }
+
+		// Makes a started specialization usable
+		void FinishSpecialization(CompiledShader* Shader);
+
+		// Starts the specializations most maps need, so they are ready before the draw that asks for them first
+		// @Options are the renderer-config options
+		virtual void StartCommonSpecializations(ShaderCompilationOptions Options) {}
+
+		// Detaches and deletes the shader stages of @Shader
+		static void DeleteShaderObjects(CompiledShader* Shader);
 
 		// Detaches and deletes the GL program object (and its attached shader stages) for @Shader.
 		// Does not delete @Shader itself -- the caller (usually ClearSpecializationCache) owns that.
@@ -2470,6 +2492,9 @@ class UXOpenGLRenderDevice : public URenderDevice
 	void RecompileShaders();
 	void InitShaders();
 
+	// What a cached program must have been built with (see ShaderProgram.cpp)
+	FString GetShaderCacheKey() const;
+
 	// Saves all shaders we've compiled to a cache file so we can load them quickly next time
 	UBOOL SaveShaderCache();
 
@@ -2800,6 +2825,7 @@ class UXOpenGLRenderDevice : public URenderDevice
 	public:
 		DrawGouraudProgram(const TCHAR* Name, UXOpenGLRenderDevice* RenDev);
 		void CreateInputLayout();
+		void StartCommonSpecializations(ShaderCompilationOptions Options);
 		void MapBuffers();
 		void UnmapBuffers();
 
@@ -2833,6 +2859,7 @@ class UXOpenGLRenderDevice : public URenderDevice
 	public:
 		DrawComplexProgram(const TCHAR* Name, UXOpenGLRenderDevice* RenDev);
 		void CreateInputLayout();
+		void StartCommonSpecializations(ShaderCompilationOptions Options);
 
 		static void BuildVertexShader(GLuint ShaderType, UXOpenGLRenderDevice* GL, FShaderWriterX& Out);
 		static void BuildFragmentShader(GLuint ShaderType, UXOpenGLRenderDevice* GL, FShaderWriterX& Out);

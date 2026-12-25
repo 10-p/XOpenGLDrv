@@ -154,7 +154,7 @@ void UXOpenGLRenderDevice::DrawComplexSurface(FSceneNode* Frame, FSurfaceInfo& S
 			RequiredOptions.SetOption(ShaderCompilationOptions::OPT_HasDetailTexture);
 		if (Surface.MacroTexture && MacroTextures)
 			RequiredOptions.SetOption(ShaderCompilationOptions::OPT_HasMacroTexture);
-		if (HasBumpMap)
+		if (HasBumpMap && RendererConfigOptions.HasOption(ShaderCompilationOptions::OPT_BumpMaps))
 			RequiredOptions.SetOption(ShaderCompilationOptions::OPT_HasBumpMap);
 #if ENGINE_VERSION==227
 		if (Surface.EnvironmentMap && EnvironmentMaps)
@@ -162,16 +162,17 @@ void UXOpenGLRenderDevice::DrawComplexSurface(FSceneNode* Frame, FSurfaceInfo& S
 		if (Surface.HeightMap && ParallaxVersion != Parallax_Disabled)
 			RequiredOptions.SetOption(ShaderCompilationOptions::OPT_HasHeightMap);
 #endif
-		// Polyflag-derived render modes
+		// Polyflag-derived render modes. Only distance fog asks for OPT_IsTranslucent and only bump maps for
+		// OPT_IsUnlit: without them the option would give a second copy of the same program.
 		if (DrawFlags & ShaderDrawFlags::DF_Masked)
 			RequiredOptions.SetOption(ShaderCompilationOptions::OPT_IsMasked);
 		if (DrawFlags & ShaderDrawFlags::DF_AlphaBlended)
 			RequiredOptions.SetOption(ShaderCompilationOptions::OPT_IsAlphaBlended);
 		if (DrawFlags & ShaderDrawFlags::DF_Modulated)
 			RequiredOptions.SetOption(ShaderCompilationOptions::OPT_IsModulated);
-		if (DrawFlags & ShaderDrawFlags::DF_Translucent)
+		if ((DrawFlags & ShaderDrawFlags::DF_Translucent) && RendererConfigOptions.HasOption(ShaderCompilationOptions::OPT_DistanceFog))
 			RequiredOptions.SetOption(ShaderCompilationOptions::OPT_IsTranslucent);
-		if (DrawFlags & ShaderDrawFlags::DF_Unlit)
+		if ((DrawFlags & ShaderDrawFlags::DF_Unlit) && RendererConfigOptions.HasOption(ShaderCompilationOptions::OPT_BumpMaps))
 			RequiredOptions.SetOption(ShaderCompilationOptions::OPT_IsUnlit);
 
 		Shader->LastPerDrawSignature = PerDrawSignature;
@@ -445,6 +446,29 @@ UXOpenGLRenderDevice::DrawComplexProgram::DrawComplexProgram(const TCHAR* Name, 
 		ShaderCompilationOptions::OPT_Editor |
 		ShaderCompilationOptions::OPT_SimulateMultiPass |
 		ShaderCompilationOptions::OPT_BicubicLightMaps;
+}
+
+// A map's surfaces are lit or not, fogged or not, masked or not and have a detail texture or not
+void UXOpenGLRenderDevice::DrawComplexProgram::StartCommonSpecializations(ShaderCompilationOptions Options)
+{
+	const DWORD Detail = Options.HasOption(ShaderCompilationOptions::OPT_DetailTextures) ? ShaderCompilationOptions::OPT_HasDetailTexture : 0;
+	const DWORD Common[] =
+	{
+		ShaderCompilationOptions::OPT_HasLightMap,
+		ShaderCompilationOptions::OPT_HasLightMap | Detail,
+		ShaderCompilationOptions::OPT_HasLightMap | ShaderCompilationOptions::OPT_HasFogMap,
+		ShaderCompilationOptions::OPT_HasLightMap | ShaderCompilationOptions::OPT_HasFogMap | Detail,
+		ShaderCompilationOptions::OPT_HasLightMap | ShaderCompilationOptions::OPT_IsMasked,
+		ShaderCompilationOptions::OPT_IsMasked,
+		ShaderCompilationOptions::OPT_IsModulated,
+		Detail,
+	};
+	for (const DWORD PerDraw : Common)
+	{
+		ShaderCompilationOptions Specialization = Options;
+		Specialization.SetOption(PerDraw);
+		StartSpecialization(Specialization);
+	}
 }
 
 void UXOpenGLRenderDevice::DrawComplexProgram::CreateInputLayout()
