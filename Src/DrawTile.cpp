@@ -71,25 +71,51 @@ void UXOpenGLRenderDevice::DrawTile(FSceneNode* Frame, FTextureInfo& Info, FLOAT
 	bool CanBuffer = false;
 	DrawTileParameters* DrawCallParams = nullptr;
 
+	ShaderProgram* Shader = Shaders[Tile_Prog];
+	const DWORD PerDrawOptionsMask = ShaderCompilationOptions::OPT_IsMasked | ShaderCompilationOptions::OPT_IsAlphaBlended;
+	const DWORD PerDrawSignature = DrawFlags & (ShaderDrawFlags::DF_Masked | ShaderDrawFlags::DF_AlphaBlended);
+
+	ShaderCompilationOptions RendererConfigOptions = Shader->CurrentSpecialization->Options;
+	RendererConfigOptions.UnsetOption(PerDrawOptionsMask);
+
+	ShaderCompilationOptions RequiredOptions;
+	if (PerDrawSignature == Shader->LastPerDrawSignature && RendererConfigOptions == Shader->LastRendererConfigOptions)
+	{
+		// Nothing that matters has changed since the last draw call -- reuse what we computed then.
+		RequiredOptions = Shader->LastResolvedOptions;
+	}
+	else
+	{
+		RequiredOptions = RendererConfigOptions; // already has the per-draw bits cleared
+		if (DrawFlags & ShaderDrawFlags::DF_Masked)
+			RequiredOptions.SetOption(ShaderCompilationOptions::OPT_IsMasked);
+		if (DrawFlags & ShaderDrawFlags::DF_AlphaBlended)
+			RequiredOptions.SetOption(ShaderCompilationOptions::OPT_IsAlphaBlended);
+
+		Shader->LastPerDrawSignature = PerDrawSignature;
+		Shader->LastRendererConfigOptions = RendererConfigOptions;
+		Shader->LastResolvedOptions = RequiredOptions;
+	}
+
 	if (ShaderCore)
 	{
-		CanBuffer = ShaderCore->VertBuffer.CanBuffer(3) && 
+		CanBuffer = ShaderCore->VertBuffer.CanBuffer(3) &&
 			ShaderCore->ParametersBuffer.CanBuffer(1) &&
 			!ShaderCore->DrawBuffer.IsFull();
-		DrawCallParams = ShaderCore->ParametersBuffer.GetCurrentElementPtr();
 	}
 	else
 	{
 		CanBuffer = ShaderES->VertBuffer.CanBuffer(6) &&
 			ShaderES->ParametersBuffer.CanBuffer(1) &&
 			!ShaderES->DrawBuffer.IsFull();
-		DrawCallParams = ShaderES->ParametersBuffer.GetCurrentElementPtr();
-	}	
+	}
 
-	// Check if global GL state will change
-	if (WillBlendStateChange(CurrentBlendPolyFlags, PolyFlags) || 
-		// Check if bound sampler state will change
-		WillTextureStateChange(0, Info, NextPolyFlags) ||
+	// Check if global GL state will change. Bound sampler state no longer needs to be pre-checked
+	// here -- BindTextureAndSampler flushes lazily, exactly when it actually needs to rebind, instead
+	// of us predicting it upfront.
+	if (WillBlendStateChange(CurrentBlendPolyFlags, PolyFlags) ||
+		// Check if we need a different shader specialization
+		!(RequiredOptions == Shader->CurrentSpecialization->Options) ||
 		// Check if we have space to batch more data
 		!CanBuffer
 #if UNREAL_TOURNAMENT_OLDUNREAL
@@ -99,15 +125,9 @@ void UXOpenGLRenderDevice::DrawTile(FSceneNode* Frame, FTextureInfo& Info, FLOAT
 		)
 	{
 		if (ShaderCore)
-		{
 			ShaderCore->Flush(!CanBuffer);
-			DrawCallParams = ShaderCore->ParametersBuffer.GetCurrentElementPtr();
-		}
 		else
-		{
 			ShaderES->Flush(!CanBuffer);
-			DrawCallParams = ShaderES->ParametersBuffer.GetCurrentElementPtr();
-		}
 
 		// Set new GL state
 		SetBlend(PolyFlags); // yes, we use the original polyflags here!
@@ -124,8 +144,11 @@ void UXOpenGLRenderDevice::DrawTile(FSceneNode* Frame, FTextureInfo& Info, FLOAT
 #endif
 	}
 
-	// Bind texture or fetch its bindless handle
-	SetTexture(DiffuseTextureIndex, Info, PolyFlags, 0);	
+	Shader->SelectSpecialization(RequiredOptions);
+
+	SetTexture(DiffuseTextureIndex, Info, PolyFlags, 0);
+
+	DrawCallParams = ShaderCore ? ShaderCore->ParametersBuffer.GetCurrentElementPtr() : ShaderES->ParametersBuffer.GetCurrentElementPtr();
 
 	// Buffer new drawcall parameters
 	const auto& TexInfo = this->TexInfo[DiffuseTextureIndex];
@@ -143,10 +166,10 @@ void UXOpenGLRenderDevice::DrawTile(FSceneNode* Frame, FTextureInfo& Info, FLOAT
 	// Buffer the tile
 	if (ShaderES)
 	{
-		ShaderES->DrawBuffer.StartDrawCall();
+		ShaderES->DrawBuffer.StartDrawCall(ShaderES->VertBuffer.CurrentAbsolutePosition());
 		// ES doesn't have geo shaders so we manually emit two triangles here
 		auto Out = ShaderES->VertBuffer.GetCurrentElementPtr();
-		const auto DrawID = ShaderES->DrawBuffer.GetDrawID();
+		const auto DrawID = ShaderES->ParametersBuffer.CurrentAbsolutePosition();
 
 		// Vertex 0
 		Out[0].Coords = glm::vec3(RFX2 * Z * (X - Frame->FX2), RFY2 * Z * (Y - Frame->FY2), Z);
@@ -192,10 +215,10 @@ void UXOpenGLRenderDevice::DrawTile(FSceneNode* Frame, FTextureInfo& Info, FLOAT
 	}
 	else
 	{
-		ShaderCore->DrawBuffer.StartDrawCall();
+		ShaderCore->DrawBuffer.StartDrawCall(ShaderCore->VertBuffer.CurrentAbsolutePosition());
 		// Our Core geo shader emits the triangles. We only need to pass the tile origin and dimensions
 		auto Out = ShaderCore->VertBuffer.GetCurrentElementPtr();
-		const auto DrawID = ShaderCore->DrawBuffer.GetDrawID();
+		const auto DrawID = ShaderCore->ParametersBuffer.CurrentAbsolutePosition();
 
 		Out->Coords = glm::vec3(X, Y, Z);
 		Out->TexCoords0 = glm::vec4(RFX2, RFY2, Frame->FX2, Frame->FY2);

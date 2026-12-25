@@ -157,7 +157,8 @@ layout(std140) uniform FrameState
   mat4 FrameUncoords;
   float Gamma;
   float LightMapIntensity;
-  float LightColorIntensity;  
+  float LightColorIntensity;
+  float YScale;
 };
 )";
 
@@ -268,17 +269,26 @@ vec4 GetTexel(uvec2 BindlessTexHandle, sampler2D BoundSampler, vec2 TexCoords)
 		Out << R"(
 vec4 ApplyPolyFlags(vec4 Color, uint DrawFlags)
 {
-  if ((DrawFlags & DF_Masked) == DF_Masked)
+#if OPT_RuntimeTextureLayers
+  if (bool(DrawFlags & DF_Masked))
   {
     if (Color.a < 0.5)
       discard;
     else Color.rgb /= Color.a;
   }
-  else if ((DrawFlags & DF_AlphaBlended) == DF_AlphaBlended)
+  else if (bool(DrawFlags & DF_AlphaBlended))
   {
     if (Color.a < 0.01)
       discard;
   }
+#elif OPT_IsMasked
+  if (Color.a < 0.5)
+    discard;
+  else Color.rgb /= Color.a;
+#elif OPT_IsAlphaBlended
+  if (Color.a < 0.01)
+    discard;
+#endif
   return Color;
 }
 )";
@@ -685,6 +695,7 @@ void UXOpenGLRenderDevice::InitShaders()
 	}
 #endif
 
+	LoadShaderCache();
 	RecompileShaders();
 
 	unguard;
@@ -700,8 +711,10 @@ void UXOpenGLRenderDevice::ResetShaders()
 		SSBOPoint->Unbind();
 	if (ArrayPoint)
 		ArrayPoint->Unbind();
+	if (IndirectPoint)
+		IndirectPoint->Unbind();
 
-	UBOPoint = SSBOPoint = ArrayPoint = nullptr;
+	UBOPoint = SSBOPoint = ArrayPoint = IndirectPoint = nullptr;
 	
 	for (const auto Shader: Shaders)
 		delete Shader;
@@ -712,6 +725,12 @@ void UXOpenGLRenderDevice::ResetShaders()
 
 void UXOpenGLRenderDevice::RecompileShaders()
 {
+	// Complex_Prog/Gouraud_Prog may be holding pooled specialization batches whose
+	// CompiledShader* pointers are about to be invalidated by ClearSpecializationCache() below
+	// (called from RecompileShader on a relevant config change) -- drain them first, or a
+	// pending batch could dereference a freed CompiledShader the next time it flushes.
+	FlushBatchedPrograms();
+
 	ShaderCompilationOptions Options;
 	Options.SetOptionsForRendererConfig(this);
 	for (const auto Shader : Shaders)
@@ -722,6 +741,162 @@ void UXOpenGLRenderDevice::RecompileShaders()
 		Shader->MapBuffers();
 		Shader->RecompileShader(Options);
 	}
+}
+
+//
+// Shader Cache Support - This is taken almost verbatim from the AntiDrv code.
+//
+
+// We stamp the shader cache with the GL vendor, renderer, version, and the XOpenGL build date.
+// If any of these change, we discard the cache and recompile all shaders from source.
+//
+// ShaderCacheLayoutVersion is an explicit salt on top of __DATE__: bump it whenever
+// DrawCallParameterInfo layouts, generated GLSL, or anything else changes that could let an old
+// cached program binary load "successfully" (glProgramBinary only checks GL_LINK_STATUS, not
+// struct/layout compatibility) but then run against a mismatched C++-side layout. __DATE__ alone
+// is calendar-day granularity, so two builds on the same day would otherwise share a cache key
+// even if the layout changed between them.
+static const INT ShaderCacheLayoutVersion = 1;
+static FString GetShaderCacheBuildDate()
+{
+	return FString::Printf(TEXT("%s v%d"), appFromAnsi(__DATE__), ShaderCacheLayoutVersion);
+}
+
+UBOOL UXOpenGLRenderDevice::SaveShaderCache()
+{
+	guard(UXOpenGLRenderDevice::SaveShaderCache);
+#if MACOSX
+	return FALSE;
+#else
+	if (!UseShaderCache || IsES() || !glGetProgramBinary)
+		return FALSE;
+
+	FArchive* Ar = GFileManager->CreateFileWriter(TEXT("XOpenGLShaderCache.dat"));
+	if (!Ar)
+		return FALSE;
+
+	FString VendorString   = appFromAnsi((const ANSICHAR*)glGetString(GL_VENDOR));
+	FString RendererString = appFromAnsi((const ANSICHAR*)glGetString(GL_RENDERER));
+	FString VersionString  = appFromAnsi((const ANSICHAR*)glGetString(GL_VERSION));
+	FString BuildDate      = GetShaderCacheBuildDate();
+	*Ar << VendorString << RendererString << VersionString << BuildDate;
+
+	INT NumEntries = 0;
+	for (const auto Shader : Shaders)
+		if (Shader)
+			NumEntries += Shader->SpecializationCache.Num();
+	*Ar << NumEntries;
+
+	for (INT ProgIndex = 0; ProgIndex < Max_Prog; ++ProgIndex)
+	{
+		if (!Shaders[ProgIndex])
+			continue;
+
+		for (TOpenGLMap<DWORD, CompiledShader*>::TIterator It(Shaders[ProgIndex]->SpecializationCache); It; ++It)
+		{
+			CompiledShader* Specialization = It.Value();
+
+			GLint  BinaryLength = 0;
+			GLenum BinaryFormat = 0;
+			glGetProgramiv(Specialization->ShaderProgramObject, GL_PROGRAM_BINARY_LENGTH, &BinaryLength);
+
+			TArray<BYTE> Binary;
+			Binary.AddZeroed(BinaryLength);
+			glGetProgramBinary(Specialization->ShaderProgramObject, BinaryLength, nullptr, &BinaryFormat, Binary.GetData());
+
+			INT SavedProgIndex = ProgIndex;
+			DWORD OptionsMask = It.Key();
+			INT SavedBinaryFormat = static_cast<INT>(BinaryFormat);
+
+			*Ar << SavedProgIndex << OptionsMask << SavedBinaryFormat << Binary;
+		}
+	}
+
+	delete Ar;
+	return TRUE;
+#endif
+	unguard;
+}
+
+UBOOL UXOpenGLRenderDevice::LoadShaderCache()
+{
+	guard(UXOpenGLRenderDevice::LoadShaderCache);
+#if MACOSX
+	return FALSE;
+#else
+	if (!UseShaderCache || IsES() || !glProgramBinary)
+		return FALSE;
+
+	FArchive* Ar = GFileManager->CreateFileReader(TEXT("XOpenGLShaderCache.dat"));
+	if (!Ar)
+		return FALSE;
+
+	FString VendorString, RendererString, VersionString, BuildDate;
+	*Ar << VendorString << RendererString << VersionString << BuildDate;
+
+	FString CurrentVendor   = appFromAnsi((const ANSICHAR*)glGetString(GL_VENDOR));
+	FString CurrentRenderer = appFromAnsi((const ANSICHAR*)glGetString(GL_RENDERER));
+	FString CurrentVersion  = appFromAnsi((const ANSICHAR*)glGetString(GL_VERSION));
+
+	if (VendorString != CurrentVendor || RendererString != CurrentRenderer || VersionString != CurrentVersion)
+	{
+		debugf(NAME_Init, TEXT("XOpenGL: Shader cache is for a different driver/GPU/GL version. Discarding it."));
+		delete Ar;
+		return FALSE;
+	}
+
+	const FString ExpectedBuildDate = GetShaderCacheBuildDate();
+	if (BuildDate != ExpectedBuildDate)
+	{
+		debugf(NAME_Init, TEXT("XOpenGL: Shader cache build date is: %s (cache) - expected: %s (client). Discarding it."), *BuildDate, *ExpectedBuildDate);
+		delete Ar;
+		return FALSE;
+	}
+
+	INT NumEntries = 0;
+	*Ar << NumEntries;
+
+	INT NumLoaded = 0;
+	for (INT n = 0; n < NumEntries; ++n)
+	{
+		INT ProgIndex = 0;
+		DWORD OptionsMask = 0;
+		INT SavedBinaryFormat = 0;
+		TArray<BYTE> Binary;
+
+		*Ar << ProgIndex << OptionsMask << SavedBinaryFormat << Binary;
+
+		if (ProgIndex < 0 || ProgIndex >= Max_Prog || !Shaders[ProgIndex] || Binary.Num() == 0)
+			continue;
+
+		CompiledShader* Specialization = new CompiledShader;
+		Specialization->Options = ShaderCompilationOptions(OptionsMask);
+		Specialization->ShaderProgramObject = glCreateProgram();
+		glProgramBinary(Specialization->ShaderProgramObject, static_cast<GLenum>(SavedBinaryFormat), Binary.GetData(), Binary.Num());
+
+		GLint Success = GL_FALSE;
+		glGetProgramiv(Specialization->ShaderProgramObject, GL_LINK_STATUS, &Success);
+		if (Success != GL_TRUE)
+		{
+			glDeleteProgram(Specialization->ShaderProgramObject);
+			delete Specialization;
+			continue;
+		}
+
+		Specialization->ShaderName = FString::Printf(TEXT("%s%s"), Shaders[ProgIndex]->ShaderName, *Specialization->Options.GetShortString());
+		Shaders[ProgIndex]->SpecializationCache.Set(OptionsMask, Specialization);
+
+		// A binary loads with its block bindings and sampler units as they were at the link: not set yet
+		UseProgram(Specialization->ShaderProgramObject);
+		Shaders[ProgIndex]->BindShaderState(Specialization);
+		++NumLoaded;
+	}
+
+	delete Ar;
+	debugf(NAME_Init, TEXT("XOpenGL: Loaded %i cached shader specializations."), NumLoaded);
+	return TRUE;
+#endif
+	unguard;
 }
 
 void UXOpenGLRenderDevice::ShaderProgram::BindShaderState(CompiledShader* Specialization)
@@ -752,7 +927,7 @@ void UXOpenGLRenderDevice::ShaderProgram::BindShaderState(CompiledShader* Specia
 
 void UXOpenGLRenderDevice::ShaderProgram::UseShader()
 {
-	glUseProgram(CurrentSpecialization->ShaderProgramObject);
+	RenDev->UseProgram(CurrentSpecialization->ShaderProgramObject);
 }
 
 void UXOpenGLRenderDevice::ShaderProgram::RecompileShader(ShaderCompilationOptions Options)
@@ -764,17 +939,56 @@ void UXOpenGLRenderDevice::ShaderProgram::RecompileShader(ShaderCompilationOptio
 		return;
 	}
 
+	// Renderer config changed: every specialization we've cached so far (they were all
+	// built against the old config) is now stale, so throw the whole cache away and let per-draw-call
+	// specialization requests lazily rebuild whatever they actually need under the new config.
+	ClearSpecializationCache();
+	SelectSpecialization(Options);
+}
+
+UXOpenGLRenderDevice::CompiledShader* UXOpenGLRenderDevice::ShaderProgram::GetOrBuildSpecialization(ShaderCompilationOptions Options)
+{
+	if (CompiledShader** Cached = SpecializationCache.Find(Options.GetMask()))
+	{
+		// Already built this specialization before. Its uniform block bindings and sampler-unit
+		// assignments are program-object state, so they're still exactly as we left them -- no
+		// GL calls needed on a cache hit.
+		return *Cached;
+	}
+
 	if (!VertexShaderFunc || !FragmentShaderFunc)
-		return;
+		return nullptr;
 
-	DeleteShader();
-	CurrentSpecialization = new CompiledShader;
-	CurrentSpecialization->Options = Options;
-	CurrentSpecialization->ShaderName = FString::Printf(TEXT("%s%s"), ShaderName, *Options.GetShortString());
+	CompiledShader* NewSpecialization = new CompiledShader;
+	NewSpecialization->Options = Options;
+	NewSpecialization->ShaderName = FString::Printf(TEXT("%s%s"), ShaderName, *Options.GetShortString());
 
-	check(BuildShaderProgram(CurrentSpecialization, VertexShaderFunc, GeoShaderFunc, FragmentShaderFunc));
-	glUseProgram(CurrentSpecialization->ShaderProgramObject);
-	BindShaderState(CurrentSpecialization);
+	check(BuildShaderProgram(NewSpecialization, VertexShaderFunc, GeoShaderFunc, FragmentShaderFunc));
+	SpecializationCache.Set(Options.GetMask(), NewSpecialization);
+
+	// BindShaderState's uniform block/sampler-unit calls aren't DSA and implicitly target
+	// whatever GL program is currently bound, so a fresh compile needs this transient bind --
+	// but it's a one-time cost per specialization, not per draw, and callers that just want to
+	// resolve a specialization without switching to it don't need to restore the previous
+	// binding afterward (Flush()/ActivateShader() always resync it before it's relied on again).
+	RenDev->UseProgram(NewSpecialization->ShaderProgramObject);
+	BindShaderState(NewSpecialization);
+
+	return NewSpecialization;
+}
+
+bool UXOpenGLRenderDevice::ShaderProgram::SelectSpecialization(ShaderCompilationOptions Options)
+{
+	if (CurrentSpecialization && CurrentSpecialization->Options == Options)
+		return false;
+
+	CompiledShader* NewSpecialization = GetOrBuildSpecialization(Options);
+	if (!NewSpecialization)
+		return false;
+
+	CurrentSpecialization = NewSpecialization;
+	RenDev->UseProgram(CurrentSpecialization->ShaderProgramObject);
+	return true;
 }
 
 bool UXOpenGLRenderDevice::ShaderProgram::BuildShaderProgram(CompiledShader* Specialization, ShaderWriterFunc VertexShaderFunc, ShaderWriterFunc GeoShaderFunc, ShaderWriterFunc FragmentShaderFunc)
@@ -813,27 +1027,34 @@ bool UXOpenGLRenderDevice::ShaderProgram::BuildShaderProgram(CompiledShader* Spe
 	return true;
 }
 
-// Deletes the current specialization, its program object included, and leaves none current.
-void UXOpenGLRenderDevice::ShaderProgram::DeleteShader()
+void UXOpenGLRenderDevice::ShaderProgram::DeleteCompiledShader(CompiledShader* Shader)
 {
-	if (!CurrentSpecialization)
+	if (!Shader || !Shader->ShaderProgramObject)
 		return;
 
-	if (CurrentSpecialization->ShaderProgramObject)
+	if (Shader->VertexShaderObject)
+		glDetachShader(Shader->ShaderProgramObject, Shader->VertexShaderObject);
+
+	if (Shader->GeoShaderObject)
+		glDetachShader(Shader->ShaderProgramObject, Shader->GeoShaderObject);
+
+	if (Shader->FragmentShaderObject)
+		glDetachShader(Shader->ShaderProgramObject, Shader->FragmentShaderObject);
+
+	// The name can be reused by a new program, so make sure UseProgram doesn't skip binding that one
+	if (RenDev->CurrentProgramObject == Shader->ShaderProgramObject)
+		RenDev->CurrentProgramObject = 0;
+	glDeleteProgram(Shader->ShaderProgramObject);
+}
+
+void UXOpenGLRenderDevice::ShaderProgram::ClearSpecializationCache()
+{
+	for (TOpenGLMap<DWORD, CompiledShader*>::TIterator It(SpecializationCache); It; ++It)
 	{
-		if (CurrentSpecialization->VertexShaderObject)
-			glDetachShader(CurrentSpecialization->ShaderProgramObject, CurrentSpecialization->VertexShaderObject);
-
-		if (CurrentSpecialization->GeoShaderObject)
-			glDetachShader(CurrentSpecialization->ShaderProgramObject, CurrentSpecialization->GeoShaderObject);
-
-		if (CurrentSpecialization->FragmentShaderObject)
-			glDetachShader(CurrentSpecialization->ShaderProgramObject, CurrentSpecialization->FragmentShaderObject);
-
-		glDeleteProgram(CurrentSpecialization->ShaderProgramObject);
+		DeleteCompiledShader(It.Value());
+		delete It.Value();
 	}
-
-	delete CurrentSpecialization;
+	SpecializationCache.Empty();
 	CurrentSpecialization = nullptr;
 }
 
@@ -918,6 +1139,20 @@ AddOptionFunc(Result, L ## #x, (OptionsMask & x) ? true : false);
     ADD_OPTION(OPT_ShaderDrawParameters)
     ADD_OPTION(OPT_ClipDistance)
     ADD_OPTION(OPT_Editor)
+    ADD_OPTION(OPT_HasLightMap)
+    ADD_OPTION(OPT_HasFogMap)
+    ADD_OPTION(OPT_HasDetailTexture)
+    ADD_OPTION(OPT_HasMacroTexture)
+    ADD_OPTION(OPT_HasBumpMap)
+    ADD_OPTION(OPT_HasEnvironmentMap)
+    ADD_OPTION(OPT_HasHeightMap)
+    ADD_OPTION(OPT_IsMasked)
+    ADD_OPTION(OPT_IsAlphaBlended)
+    ADD_OPTION(OPT_IsModulated)
+    ADD_OPTION(OPT_IsTranslucent)
+    ADD_OPTION(OPT_IsRenderFog)
+    ADD_OPTION(OPT_IsUnlit)
+    ADD_OPTION(OPT_RuntimeTextureLayers)
     ADD_OPTION(OPT_BicubicLightMaps)
 
     if (Result.Len() == 0)

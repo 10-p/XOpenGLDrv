@@ -27,10 +27,8 @@
 //
 // This function ensures the masked and non-masked copies of the texture map to different keys in the BindMap.
 // We rely on the fact that the least significant bits of a CacheID are always zero. This means it is safe to reuse
-// said bits as a tag.
+// said bits as a tag (MASKED_TEXTURE_TAG, see XOpenGL.h).
 //
-#define MASKED_TEXTURE_TAG 4
-
 // PF_NoSmooth is a draw's flag, not the texture's, and applies to the diffuse texture only (not to the lightmap,
 // detail or other layers drawn with it): the draw takes the texture's NoSmoothSampler.
 static inline UBOOL DrawsNoSmooth(INT Multi, DWORD PolyFlags)
@@ -40,10 +38,13 @@ static inline UBOOL DrawsNoSmooth(INT Multi, DWORD PolyFlags)
 
 static void FixCacheID(FTextureInfo& Info, DWORD PolyFlags)
 {
-	if ((PolyFlags & PF_Masked) && Info.Format == TEXF_P8)
-	{
+	// Only a P8 texture has a masked copy: other kinds (CID_ShadowMap, CID_RenderFogMap) have the tag's bit in their base ID.
+	if (Info.Format != TEXF_P8)
+		return;
+	if (PolyFlags & PF_Masked)
 		Info.CacheID |= MASKED_TEXTURE_TAG;
-	}
+	else
+		Info.CacheID &= ~static_cast<QWORD>(MASKED_TEXTURE_TAG);
 }
 
 UXOpenGLRenderDevice::FCachedTexture*
@@ -105,22 +106,6 @@ UXOpenGLRenderDevice::GetCachedTextureInfo
 	return Result;
 }
 
-BOOL UXOpenGLRenderDevice::WillTextureStateChange(INT Multi, FTextureInfo& Info, DWORD PolyFlags)
-{
-	BOOL IsResidentBindlessTexture = FALSE, IsBoundToTMU = FALSE, IsTextureDataStale = FALSE;
-	GetCachedTextureInfo(Multi, Info, PolyFlags, IsResidentBindlessTexture, IsBoundToTMU, IsTextureDataStale, FALSE);
-
-	// We need to re-upload a texture we're currently using
-	if (IsTextureDataStale)
-		return TRUE;
-
-	// We will have to evict a TMU => stop batching
-	if (!UsingBindlessTextures && !IsBoundToTMU)
-		return TRUE;
-
-	return FALSE;
-}
-
 #if UNREAL_TOURNAMENT_OLDUNREAL
 UBOOL UXOpenGLRenderDevice::SupportsTextureFormat(ETextureFormat Format)
 {
@@ -164,11 +149,14 @@ void UXOpenGLRenderDevice::UpdateTextureRect(FTextureInfo& Info, INT U, INT V, I
 	if (!Bind)
 		return;
 
-	if (WillTextureStateChange(-1, Info, 0))
-	{
-		// flush buffered data
-		Shaders[ActiveProgram]->Flush(false);
-	}
+	// We're about to re-upload new data into this texture (and, if it's not bindless-resident, also
+	// rebind it to the temporary upload slot below). Either way, any draw calls we've already batched
+	// up but not yet issued were built expecting the OLD contents/binding, so flush them now -- this
+	// has to happen regardless of bindless residency, since a bindless-resident texture's pending
+	// batch dependency is on its *contents*, not on which TMU it's bound to. Complex_Prog and
+	// Gouraud_Prog can each independently have pending draws referencing this texture, so both need
+	// draining here, not just whichever one is currently active.
+	FlushBatchedPrograms();
 
 	// Use TMU 8 as a temporary storage location
 	if (!IsResidentBindlessTexture)
@@ -324,8 +312,38 @@ static BYTE* XOpenGLTranscodeDXT1(const BYTE* Src, INT W, INT H, BYTE* Work, BYT
 }
 #endif
 
+void UXOpenGLRenderDevice::SetTextureHandleResidency(GLuint64 Handle, BOOL& IsResident, BOOL MakeResident)
+{
+	if (!Handle || IsResident == MakeResident)
+		return;
+	if (MakeResident)
+		glMakeTextureHandleResidentARB(Handle);
+	else
+		glMakeTextureHandleNonResidentARB(Handle);
+	IsResident = MakeResident;
+	NumResidentTexHandles += MakeResident ? 1 : -1;
+}
+
 BOOL UXOpenGLRenderDevice::UploadTexture(FTextureInfo& Info, FCachedTexture* Bind, DWORD PolyFlags, BOOL IsFirstUpload, BOOL IsBindlessTexture, BOOL PartialUpload, INT U, INT V, INT UL, INT VL, BYTE* TextureData)
 {
+	// stijn: this texture's bindless handle is currently resident, and we're about to modify its
+	// contents. Doing this without revoking residency is apparently undefined behavior, but the
+	// NVIDIA drivers tolerate it without complaining. The AMD drivers also tolerate it, but
+	// performance tanks if we do it.
+	// By revoking residency here, bindless+ssbo+persistent buffers+indirect draw becomes the fastest
+	// rendering path on AMD too...
+	// We only do this on AMD though. Toggling residency on every re-upload made performance tank on
+	// Linux+NVIDIA (especially with __GL_THREADED_OPTIMIZATIONS), and NVIDIA doesn't need it.
+	const BOOL ToggleResidency = IsAMD && IsBindlessTexture && Bind->BindlessTexHandle && Bind->BindlessTexResident;
+	const BOOL ToggleNoSmoothResidency = IsAMD && IsBindlessTexture && Bind->NoSmoothBindlessTexHandle && Bind->NoSmoothBindlessTexResident;
+	if (ToggleResidency)
+		SetTextureHandleResidency(Bind->BindlessTexHandle, Bind->BindlessTexResident, FALSE);
+	if (ToggleNoSmoothResidency)
+		SetTextureHandleResidency(Bind->NoSmoothBindlessTexHandle, Bind->NoSmoothBindlessTexResident, FALSE);
+
+	if (IsBindlessTexture && !IsFirstUpload)
+		Stats.ResidentTexReuploads++;
+
 	bool UnsupportedTexture = false;
 
 	if (Info.NumMips && !Info.Mips[0])
@@ -844,7 +862,14 @@ BOOL UXOpenGLRenderDevice::UploadTexture(FTextureInfo& Info, FCachedTexture* Bin
 #endif
 
 	// Set max level.
-	if (IsFirstUpload || Bind->MaxLevel != MaxLevel)
+	// Not for a texture that already has a bindless handle, though:
+	// - We upload those with DSA and never bind them, so glTexParameteri would change whatever texture
+	//   is bound to the active unit instead. With bindless on, that's some other, resident texture,
+	//   modified without revoking its residency first.
+	// - ARB_bindless_texture freezes a texture's parameters once a handle exists for it (TexParameter*
+	//   on it is INVALID_OPERATION), so there's no correct way to change MAX_LEVEL here anyway.
+	// Bind->MaxLevel keeps describing what the texture really has.
+	if (!IsBindlessTexture && (IsFirstUpload || Bind->MaxLevel != MaxLevel))
 	{
 		Bind->MaxLevel = MaxLevel;
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, MaxLevel);
@@ -853,6 +878,11 @@ BOOL UXOpenGLRenderDevice::UploadTexture(FTextureInfo& Info, FCachedTexture* Bin
 	// Cleanup.
 	if (SupportsLazyTextures)
 		Info.Unload();
+
+	if (ToggleResidency)
+		SetTextureHandleResidency(Bind->BindlessTexHandle, Bind->BindlessTexResident, TRUE);
+	if (ToggleNoSmoothResidency)
+		SetTextureHandleResidency(Bind->NoSmoothBindlessTexHandle, Bind->NoSmoothBindlessTexResident, TRUE);
 
 	return !UnsupportedTexture;
 }
@@ -899,10 +929,29 @@ void UXOpenGLRenderDevice::SetTexture(INT Multi, FTextureInfo& Info, DWORD PolyF
 	// Bail out early if the texture is fully up-to-date
 	if (Bind && (IsResidentBindlessTexture || IsBoundToTMU) && !IsTextureDataStale)
 	{
+		Bind->LastUsedFrame = TextureCacheFrame;
 		Tex.BindlessTexHandle = NoSmooth ? Bind->NoSmoothBindlessTexHandle : Bind->BindlessTexHandle;
 		STAT(unclockFast(Stats.BindCycles));
 		return;
 	}
+
+	// stijn: we didn't bail out above, so *something* about this texture is about to change: either
+	// we're binding a different texture to TMU Multi, or we're about to re-upload new data into a
+	// texture that's already bound/resident somewhere (IsTextureDataStale). Either way, any draw calls
+	// we've already batched up but not yet issued were built expecting the OLD binding/contents, so
+	// flush them now, before we touch anything. This covers the bindless-resident-but-stale case too,
+	// which is the one case where we won't end up calling BindTextureAndSampler below at all.
+	// Complex_Prog and Gouraud_Prog both funnel through this same function using the same texture
+	// index constants, so either one can independently have pending draws depending on the old
+	// binding/contents.
+	// If we're re-uploading an existing texture, pending draws may sample it through any unit (or
+	// through its bindless handle), so drain both programs. If we're just binding a different
+	// texture to TMU Multi, only draws that sample TMU Multi care.
+	const bool WillChangeExistingContents = Bind && Bind->Id && (Info.bRealtimeChanged || IsTextureDataStale);
+	if (WillChangeExistingContents)
+		FlushBatchedPrograms();
+	else
+		FlushProgramsUsingTextureUnit(Multi);
 
     // Make current.
 	Tex.CurrentCacheID   = Info.CacheID;
@@ -913,6 +962,12 @@ void UXOpenGLRenderDevice::SetTexture(INT Multi, FTextureInfo& Info, DWORD PolyF
 		// Figure out OpenGL-related scaling for the texture.
 		Bind = &BindMap->Set( Info.CacheID, FCachedTexture() );
 		memset(Bind, 0, sizeof(FCachedTexture));
+
+		// Diagnostic: what kind of texture is this?
+		if (IsAtlasCacheID(Info.CacheID))
+			CachedAtlasTextures++;
+		else
+			CachedTexturesByKind[GetCacheIDKind(Info.CacheID)]++;
 	}
 
 	UBOOL IsNewBind = Bind->Id == 0;
@@ -956,7 +1011,7 @@ void UXOpenGLRenderDevice::SetTexture(INT Multi, FTextureInfo& Info, DWORD PolyF
         }
         else
         {
-            glMakeTextureHandleResidentARB(BindlessTexHandle);
+            SetTextureHandleResidency(BindlessTexHandle, NoSmooth ? Bind->NoSmoothBindlessTexResident : Bind->BindlessTexResident, TRUE);
         }
 
         unguard;
@@ -964,10 +1019,13 @@ void UXOpenGLRenderDevice::SetTexture(INT Multi, FTextureInfo& Info, DWORD PolyF
     else if (IsNewBind)
     {
         Bind->BindlessTexHandle = 0;
+        Bind->BindlessTexResident = FALSE;
         Bind->NoSmoothBindlessTexHandle = 0;
+        Bind->NoSmoothBindlessTexResident = FALSE;
     }
 
 	Tex.BindlessTexHandle = BindlessTexHandle;
+	Bind->LastUsedFrame = TextureCacheFrame;
 
     CHECK_GL_ERROR();
 	STAT(unclockFast(Stats.ImageCycles));
@@ -984,11 +1042,13 @@ DWORD UXOpenGLRenderDevice::GetPolyFlagsAndDrawFlags(DWORD PolyFlags, DWORD& Dra
 	else if (RemoveOccludeIfSolid)
 		PolyFlags &= ~PF_Occlude;
 	// stijn: The skybox in zp01-umssakuracrashsite has PF_Translucent|PF_Masked. If we strip off PF_Masked here, the skybox renders incorrectly
+	// TODO: stijn: reevaluate this. I think we needed this because we didn't select the masked version of the texture when
+	// TODO: stijn: we rendered PF_Translucent (but D3D9Drv did)
 	//else if (PolyFlags & (PF_Translucent | PF_AlphaBlend))
 	//	PolyFlags &= ~PF_Masked;
 
 	// fast path. If no relevant polyflags have changed since our previous query, then just return the same ShaderOptions as last time
-	const DWORD RelevantPolyFlags = (PF_Modulated | PF_RenderFog | PF_Masked | PF_Straight_AlphaBlend | PF_Premultiplied_AlphaBlend | PF_Unlit | PF_Translucent | PF_Environment);
+	constexpr DWORD RelevantPolyFlags = (PF_Modulated | PF_RenderFog | PF_Masked | PF_Straight_AlphaBlend | PF_Premultiplied_AlphaBlend | PF_Unlit | PF_Translucent | PF_Environment);
 	if ((CachedPolyFlags & RelevantPolyFlags) ^ (PolyFlags & RelevantPolyFlags))
 	{
 		DrawFlags = ShaderDrawFlags::DF_None;
@@ -1074,16 +1134,15 @@ void UXOpenGLRenderDevice::SetBlend(DWORD PolyFlags)
 
 	// Check to disable culling or other frontface if needed (or more other affecting states yet). Perhaps should add own RenderFlags if so.
 	DWORD Xor = CurrentBlendPolyFlags ^ PolyFlags;
+#if UNREAL_OLDUNREAL
 	if (Xor & (PF_TwoSided | PF_RenderHint))
 	{
-#if ENGINE_VERSION==227
 		if (PolyFlags & PF_TwoSided)
 			glDisable(GL_CULL_FACE);
 		else
 			glEnable(GL_CULL_FACE);
-#endif
-		CurrentBlendPolyFlags = PolyFlags;
 	}
+#endif
 
 	// Detect changes in the blending modes.
 	if (Xor & (PF_Translucent | PF_Modulated | PF_Invisible | PF_AlphaBlend | PF_Occlude | PF_Highlighted | PF_RenderFog))
@@ -1093,8 +1152,9 @@ void UXOpenGLRenderDevice::SetBlend(DWORD PolyFlags)
 			if (!(PolyFlags & (PF_Invisible | PF_Translucent | PF_Modulated | PF_AlphaBlend | PF_Highlighted)))
 			{
 				//instead of forcing permanent state changes when disabling glBend use this as default state. Also fixes some flickering due to these changes.
+				// The constant blend color is (0,0,0,0), i.e. add...nothing :) That's GL's initial value and
+				// nothing in this renderer ever changes it, so we don't re-set it on every switch back to opaque.
 				glBlendFunc(GL_ONE, GL_CONSTANT_COLOR);
-				glBlendColor(0.0, 0.0, 0.0, 0.0);//actually add...nothing :)
 			}
 			else if (PolyFlags & PF_Invisible)
 			{
@@ -1143,16 +1203,21 @@ void UXOpenGLRenderDevice::SetBlend(DWORD PolyFlags)
 			else
 				glDepthMask(GL_FALSE);
 		}
-		CurrentBlendPolyFlags = PolyFlags;
 	}
+
+	CurrentBlendPolyFlags = PolyFlags;
+
 	STAT(unclockFast(Stats.BlendCycles));
 	unguard;
 }
 
 BOOL UXOpenGLRenderDevice::WillBlendStateChange(DWORD OldPolyFlags, DWORD NewPolyFlags)
 {
-	// stijn: returns true if the polyflag switch will cause a change in the blending mode
-	return ((OldPolyFlags ^ NewPolyFlags) & (PF_TwoSided | PF_RenderHint | PF_Translucent | PF_Modulated | PF_Invisible | PF_AlphaBlend | PF_Occlude | PF_Highlighted | PF_RenderFog | PF_Selected)) ? TRUE : FALSE;
+	DWORD Mask = PF_Translucent | PF_Modulated | PF_Invisible | PF_AlphaBlend | PF_Occlude | PF_Highlighted | PF_RenderFog | PF_Selected;
+#if UNREAL_OLDUNREAL // stijn: We don't support PF_TwoSided in UT
+	Mask |= PF_TwoSided | PF_RenderHint;
+#endif
+	return ((OldPolyFlags ^ NewPolyFlags) & Mask) ? TRUE : FALSE;
 }
 
 constexpr GLenum ModeList[] = { GL_LESS, GL_EQUAL, GL_LEQUAL, GL_GREATER, GL_GEQUAL, GL_NOTEQUAL, GL_ALWAYS };

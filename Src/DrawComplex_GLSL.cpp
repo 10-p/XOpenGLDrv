@@ -23,16 +23,26 @@ const UXOpenGLRenderDevice::ShaderProgram::DrawCallParameterInfo UXOpenGLRenderD
 	{"vec4", "FogMapUV", 0},
 	{"vec4", "DetailUV", 0},
 	{"vec4", "MacroUV", 0},
+#if ENGINE_VERSION==227
 	{"vec4", "EnviroMapUV", 0},
+#endif
 	{"vec4", "DiffuseInfo", 0},
 	{"vec4", "MacroInfo", 0},
+#if UNREAL_OLDUNREAL
 	{"vec4", "BumpMapInfo", 0},
+#endif
+#if ENGINE_VERSION==227
 	{"vec4", "HeightMapInfo", 0},
+#endif
 	{"vec4", "XAxis", 0},
 	{"vec4", "YAxis", 0},
 	{"vec4", "ZAxis", 0},
 	{"vec4", "DrawColor", 0},
+#if ENGINE_VERSION==227
     {"uvec4", "TexHandles", 4},
+#else
+    {"uvec4", "TexHandles", 3},
+#endif
 	{"uint", "DrawFlags", 0},
     {"uint", "LightMapSize", 0},
     {"uint", "LightMapClamp", 0},
@@ -46,7 +56,6 @@ void UXOpenGLRenderDevice::DrawComplexProgram::BuildVertexShader(GLuint ShaderTy
     Out << R"(
 layout(location = 0) in vec3 Coords; // == gl_Vertex
 layout(location = 1) in uint DrawID; // emulated gl_DrawID
-layout(location = 2) in vec4 Normal;
 
 out vec3 vCoords;
 out vec2 vTexCoords;
@@ -110,48 +119,82 @@ void main(void)
   vTexCoords = (MapDot - TexMapPan) * TexMapMult;
 
   // Texture UV Lightmap to fragment
-  if ((DrawFlags & DF_LightMap) == DF_LightMap)
+#if OPT_HasLightMap
   {
+#if OPT_RuntimeTextureLayers
+    if (bool(DrawFlags & DF_LightMap))
+    {
+#endif
     vec2 LightMapMult = GetLightMapUV(DrawID).xy;
     vec2 LightMapPan = GetLightMapUV(DrawID).zw;
     vLightMapCoords = (MapDot - LightMapPan) * LightMapMult;
+#if OPT_RuntimeTextureLayers
+    }
+#endif
   }
+#endif
 
   // Texture UV FogMap
-  if ((DrawFlags & DF_FogMap) == DF_FogMap)
+#if OPT_HasFogMap
   {
+#if OPT_RuntimeTextureLayers
+    if (bool(DrawFlags & DF_FogMap))
+    {
+#endif
     vec2 FogMapMult = GetFogMapUV(DrawID).xy;
     vec2 FogMapPan = GetFogMapUV(DrawID).zw;
     vFogMapCoords = (MapDot - FogMapPan) * FogMapMult;
+#if OPT_RuntimeTextureLayers
+    }
+#endif
   }
+#endif
 
   // Texture UV DetailTexture
-#if OPT_DetailTextures
-  if ((DrawFlags & DF_DetailTexture) == DF_DetailTexture)
+#if OPT_DetailTextures && OPT_HasDetailTexture
   {
+#if OPT_RuntimeTextureLayers
+    if (bool(DrawFlags & DF_DetailTexture))
+    {
+#endif
     vec2 DetailMult = GetDetailUV(DrawID).xy;
     vec2 DetailPan = GetDetailUV(DrawID).zw;
     vDetailTexCoords = (MapDot - DetailPan) * DetailMult;
+#if OPT_RuntimeTextureLayers
+    }
+#endif
   }
 #endif
 
   // Texture UV Macrotexture
-#if OPT_MacroTextures
-  if ((DrawFlags & DF_MacroTexture) == DF_MacroTexture)
+#if OPT_MacroTextures && OPT_HasMacroTexture
   {
+#if OPT_RuntimeTextureLayers
+    if (bool(DrawFlags & DF_MacroTexture))
+    {
+#endif
     vec2 MacroMult = GetMacroUV(DrawID).xy;
     vec2 MacroPan = GetMacroUV(DrawID).zw;
     vMacroTexCoords = (MapDot - MacroPan) * MacroMult;
+#if OPT_RuntimeTextureLayers
+    }
+#endif
   }
 #endif
 
   // Texture UV EnvironmentMap
-#if OPT_EnvironmentMaps
-  if ((DrawFlags & DF_EnvironmentMap) == DF_EnvironmentMap)
+#if OPT_EnvironmentMaps && OPT_HasEnvironmentMap
   {
+#if OPT_RuntimeTextureLayers
+    if (bool(DrawFlags & DF_EnvironmentMap))
+    {
+#endif
     vec2 EnvironmentMapMult = GetEnviroMapUV(DrawID).xy;
     vec2 EnvironmentMapPan = GetEnviroMapUV(DrawID).zw;
     vEnvironmentTexCoords = (MapDot - EnvironmentMapPan) * EnvironmentMapMult;
+#if OPT_RuntimeTextureLayers
+    }
+#endif
   }
 #endif
 
@@ -425,14 +468,20 @@ void main(void)
   int NumLights = int(LightData4[0].y);
 #endif
 
-#if OPT_HeightMaps
-  if ((DrawFlags & DF_HeightMap) == DF_HeightMap)
+#if OPT_HeightMaps && OPT_HasHeightMap
   {
+#if OPT_RuntimeTextureLayers
+    if (bool(DrawFlags & DF_HeightMap))
+    {
+#endif
     float parallaxHeight = 1.0;
     // get new texture coordinates from Parallax Mapping
     texCoords = ParallaxMapping(vTexCoords, TangentViewDir, GetTexHandleHelper(vDrawID, HeightMapIndex), parallaxHeight);
     //if(texCoords.x > 1.0 || texCoords.y > 1.0 || texCoords.x < 0.0 || texCoords.y < 0.0)
     //discard; // texCoords = vTexCoords;
+#if OPT_RuntimeTextureLayers
+    }
+#endif
   }
 #endif
 
@@ -471,8 +520,12 @@ void main(void)
   TotalColor *= LightColor;
 
 #else
-  if ((DrawFlags & DF_LightMap) == DF_LightMap)
+#if OPT_HasLightMap
   {
+#if OPT_RuntimeTextureLayers
+    if (bool(DrawFlags & DF_LightMap))
+    {
+#endif
 # if OPT_BicubicLightMaps
     LightColor = GetLightMapTexelBicubic(GetTexHandleHelper(vDrawID, LightMapIndex), vLightMapCoords, GetLightMapSize(vDrawID), GetLightMapClamp(vDrawID));
 # else
@@ -487,12 +540,19 @@ void main(void)
 # endif
 	  * (LightMapIntensity * 255.0 / 127.0);
     LightColor.a = 1.0;
+#if OPT_RuntimeTextureLayers
+    }
+#endif
   }
 #endif
+#endif
 
-#if OPT_DetailTextures
-  if ((DrawFlags & DF_DetailTexture) == DF_DetailTexture)
+#if OPT_DetailTextures && OPT_HasDetailTexture
   {
+#if OPT_RuntimeTextureLayers
+    if (bool(DrawFlags & DF_DetailTexture))
+    {
+#endif
     float NearZ = vCoords.z / 512.0;
     float DetailScale = 1.0;
     float bNear;
@@ -518,37 +578,58 @@ void main(void)
         TotalColor.rgb *= DetailTexColor.rgb;
       }
     }
+#if OPT_RuntimeTextureLayers
+    }
+#endif
   }
 #endif
 
-#if OPT_MacroTextures
-  if ((DrawFlags & DF_MacroTexture) == DF_MacroTexture)
-  {    
+#if OPT_MacroTextures && OPT_HasMacroTexture
+  {
+#if OPT_RuntimeTextureLayers
+    if (bool(DrawFlags & DF_MacroTexture))
+    {
+#endif
     vec4 MacrotexColor = GetTexel(GetTexHandleHelper(vDrawID, MacroTextureIndex), TMUMacro, vMacroTexCoords);
-    if ((DrawFlags & DF_Masked) == DF_Masked)
+#if OPT_RuntimeTextureLayers
+    if (bool(DrawFlags & DF_Masked))
     {
       if (MacrotexColor.a < 0.5)
         discard;
       else MacrotexColor.rgb /= MacrotexColor.a;
     }
-	else if ((DrawFlags & DF_AlphaBlended) == DF_AlphaBlended)
+    else if (bool(DrawFlags & DF_AlphaBlended))
     {
       if (MacrotexColor.a < 0.01)
         discard;
     }
+#elif OPT_IsMasked
+    if (MacrotexColor.a < 0.5)
+      discard;
+    else MacrotexColor.rgb /= MacrotexColor.a;
+#elif OPT_IsAlphaBlended
+    if (MacrotexColor.a < 0.01)
+      discard;
+#endif
 
     vec3 hsvMacroTex = rgb2hsv(MacrotexColor.rgb);
     hsvMacroTex.b += (MacrotexColor.r - 0.1);
     hsvMacroTex = hsv2rgb(hsvMacroTex);
     MacrotexColor = vec4(hsvMacroTex, 1.0);
     TotalColor *= MacrotexColor;
+#if OPT_RuntimeTextureLayers
+    }
+#endif
   }
 #endif
 
 	// BumpMap (Normal Map)
-#if OPT_BumpMaps
-  if ((DrawFlags & DF_BumpMap) == DF_BumpMap)
+#if OPT_BumpMaps && OPT_HasBumpMap
   {
+#if OPT_RuntimeTextureLayers
+    if (bool(DrawFlags & DF_BumpMap))
+    {
+#endif
     float MinLight = 0.05f;
     
     //normal from normal map
@@ -575,8 +656,9 @@ void main(void)
       float b = NormalLightRadius / (NormalLightRadius * NormalLightRadius * MinLight);
       float attenuation = NormalLightRadius / (dist + b * dist * dist);
 
-      if ((DrawFlags & DF_Unlit) == DF_Unlit)
-        InLightPos = vec3(1.0, 1.0, 1.0); //no idea whats best here. Arbitrary value based on some tests.
+#if OPT_IsUnlit
+      InLightPos = vec3(1.0, 1.0, 1.0); //no idea whats best here. Arbitrary value based on some tests.
+#endif
 
       if ((NormalLightRadius == 0.0 || (dist > NormalLightRadius) || (bZoneNormalLight && (LightData4[i].z != LightData4[i].w))) && !bSunlight) // Do not consider if not in range or in a different zone.
         continue;
@@ -599,55 +681,85 @@ void main(void)
       TotalBumpColor += (ambient + diffuse + specular) * attenuation;
     }
     TotalColor += vec4(clamp(TotalBumpColor, 0.0, 1.0), 1.0);
+#if OPT_RuntimeTextureLayers
+    }
+#endif
   }
 #endif
 
   vec4 FogColor = vec4(0.0);
 
-  if ((DrawFlags & DF_FogMap) == DF_FogMap)
+#if OPT_HasFogMap
+#if OPT_RuntimeTextureLayers
+  if (bool(DrawFlags & DF_FogMap))
+#endif
 # if OPT_GLES
     // The fog map is BGRA and the ES upload keeps that order, so it is swizzled like the light map above.
     FogColor = GetTexel(GetTexHandleHelper(vDrawID, FogMapIndex), TMUFogMap, vFogMapCoords).bgra * 2.0;
 # else
     FogColor = GetTexel(GetTexHandleHelper(vDrawID, FogMapIndex), TMUFogMap, vFogMapCoords) * 2.0;
 # endif
+#endif
 
-#if OPT_EnvironmentMaps
-  if ((DrawFlags & DF_EnvironmentMap) == DF_EnvironmentMap)
-  {    
+#if OPT_EnvironmentMaps && OPT_HasEnvironmentMap
+  {
+#if OPT_RuntimeTextureLayers
+    if (bool(DrawFlags & DF_EnvironmentMap))
+    {
+#endif
     vec4 EnvironmentColor = GetTexel(GetTexHandleHelper(vDrawID, EnvironmentMapIndex), TMUEnvironmentMap, vEnvironmentTexCoords);
-    if ((DrawFlags & DF_Masked) == DF_Masked)
+#if OPT_RuntimeTextureLayers
+    if (bool(DrawFlags & DF_Masked))
     {
       if (EnvironmentColor.a < 0.5)
         discard;
       else EnvironmentColor.rgb /= EnvironmentColor.a;
     }
-    else if ((DrawFlags & DF_AlphaBlended) == DF_AlphaBlended)
+    else if (bool(DrawFlags & DF_AlphaBlended))
     {
       if (EnvironmentColor.a < 0.01)
         discard;
     }
+#elif OPT_IsMasked
+    if (EnvironmentColor.a < 0.5)
+      discard;
+    else EnvironmentColor.rgb /= EnvironmentColor.a;
+#elif OPT_IsAlphaBlended
+    if (EnvironmentColor.a < 0.01)
+      discard;
+#endif
 
     TotalColor *= vec4(EnvironmentColor.rgb, 1.0);
+#if OPT_RuntimeTextureLayers
+    }
+#endif
   }
 #endif
 
-  if ((DrawFlags & DF_Modulated) != DF_Modulated)
-    TotalColor = TotalColor * LightColor;
+#if !OPT_IsModulated
+  TotalColor = TotalColor * LightColor;
+#endif
 
   TotalColor += FogColor;
 
 #if OPT_DistanceFog
-  // Add DistanceFog, needs to be added after Light has been applied. 
+  // Add DistanceFog, needs to be added after Light has been applied.
   if (DistanceFogMode >= 0)
   {
     vec4 MixColor;
-    if ((DrawFlags & DF_Modulated) == DF_Modulated)
-      MixColor = vec4(0.5, 0.5, 0.5, 0.0);
-    else if ((DrawFlags & DF_Translucent) == DF_Translucent && (DrawFlags & DF_EnvironmentMap) != DF_EnvironmentMap)
-      MixColor = vec4(0.0, 0.0, 0.0, 0.0);
-    else
-      MixColor = DistanceFogColor;
+#if OPT_IsModulated
+    MixColor = vec4(0.5, 0.5, 0.5, 0.0);
+#elif OPT_IsTranslucent
+#if OPT_RuntimeTextureLayers
+    MixColor = bool(DrawFlags & DF_EnvironmentMap) ? DistanceFogColor : vec4(0.0, 0.0, 0.0, 0.0);
+#elif !OPT_HasEnvironmentMap
+    MixColor = vec4(0.0, 0.0, 0.0, 0.0);
+#else
+    MixColor = DistanceFogColor;
+#endif
+#else
+    MixColor = DistanceFogColor;
+#endif
 
     float FogCoord = abs(vEyeSpacePos.z / vEyeSpacePos.w);
     TotalColor = mix(TotalColor, MixColor, getFogFactor(FogCoord));

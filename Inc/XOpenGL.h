@@ -53,6 +53,13 @@
 
 #include "XOpenGLTemplate.h" //thanks han!
 
+// ReduceMouseLag's DXGI swap chain presents into the window the driver itself owns, so only a WGL build has it.
+#if !SDLBUILD && !OLDUNREAL_WINXP
+#define XOPENGL_DXGI 1
+#else
+#define XOPENGL_DXGI 0
+#endif
+
 #if ENGINE_VERSION==436 || ENGINE_VERSION==430 || XOGL_UE1_V4XX
 #define clockFast(Timer)   {Timer -= appCycles();}
 #define unclockFast(Timer) {Timer += appCycles()-34;}
@@ -61,7 +68,7 @@
 // None of the original renderer or audio devices did this because you can easily trigger
 // another crash during cleanup. This would change your crash message and hide the original
 // cause of the crash.
-#define XOPENGL_REALLY_WANT_NONCRITICAL_CLEANUP 1
+#define XOPENGL_REALLY_WANT_NONCRITICAL_CLEANUP 0
 #define XOPENGL_MODIFIED_LOCK 1
 
 #define FGetHSV FPlane::GetHSV
@@ -101,6 +108,9 @@
 #define DRAWCOMPLEX_SIZE 1024
 #define DRAWGOURAUDPOLY_SIZE 1024
 #define NUMBUFFERS 8
+
+// Tag that FixCacheID (SetTexture.cpp) adds to a P8 texture's CacheID for its PF_Masked copy
+#define MASKED_TEXTURE_TAG 4
 
 #if ENGINE_VERSION>=430 && ENGINE_VERSION<1100
 # define MAX_LIGHTS 256
@@ -579,6 +589,11 @@ class UXOpenGLRenderDevice : public URenderDevice
 	BITFIELD UsePersistentBuffers;
 	BITFIELD UseBufferInvalidation;
 	BITFIELD UseShaderDrawParameters;
+	BITFIELD UseIndirectDraw;
+	BITFIELD UseShaderCache;
+#if XOPENGL_DXGI
+	BITFIELD ReduceMouseLag; // Present through a low-latency DXGI flip-model swapchain (WGL_NV_DX_interop)
+#endif
 
 	// Not really in use...(yet)
 	BITFIELD UseMeshBuffering; //Buffer (Static)Meshes for drawing.
@@ -606,9 +621,34 @@ class UXOpenGLRenderDevice : public URenderDevice
 	BYTE ParallaxVersion;
 	BYTE UseVSync;
 
+	// On an OpenGL ES context each batch fills its buffers whole and rotates them after the flush: a glBufferSubData
+	// into a buffer that queued draws still read makes those drivers copy the buffer or wait. Not on WebGL: it
+	// refuses a draw whose uniform buffer is smaller than the block, and a whole fill sizes the parameters buffer to
+	// the batch.
+	inline bool ReplaceWholeBuffers() const
+	{
+#ifdef __EMSCRIPTEN__
+		return false;
+#else
+		return IsES();
+#endif
+	}
+
 	// Not configurable
 	bool	UsingPersistentBuffers;
 	bool	UsingShaderDrawParameters;
+	bool	UsingIndirectDraw;
+	bool	UsingDSABufferUploads; // glNamedBuffer(Sub)Data available, so buffer uploads don't need a generic bind first
+
+	// Last program we passed to glUseProgram on this context. Lets us skip redundant program switches.
+	GLuint	CurrentProgramObject;
+	void UseProgram(GLuint ProgramObject)
+	{
+		if (CurrentProgramObject == ProgramObject)
+			return;
+		glUseProgram(ProgramObject);
+		CurrentProgramObject = ProgramObject;
+	}
 	bool    UsingGeometryShaders;
 	static INT LogLevel; // Verbosity level of the GL debug logging
 
@@ -624,6 +664,30 @@ class UXOpenGLRenderDevice : public URenderDevice
     static PFNWGLCREATECONTEXTATTRIBSARBPROC wglCreateContextAttribsARB;
 	static PFNWGLGETEXTENSIONSSTRINGARBPROC wglGetExtensionsStringARB;
 	TArray<FPlane> SupportedDisplayModes;
+
+# if XOPENGL_DXGI
+	// DXGI low-latency swapchain (ReduceMouseLag) via WGL_NV_DX_interop.
+	static PFNWGLDXOPENDEVICENVPROC wglDXOpenDeviceNV;
+	static PFNWGLDXCLOSEDEVICENVPROC wglDXCloseDeviceNV;
+	static PFNWGLDXREGISTEROBJECTNVPROC wglDXRegisterObjectNV;
+	static PFNWGLDXUNREGISTEROBJECTNVPROC wglDXUnregisterObjectNV;
+	static PFNWGLDXLOCKOBJECTSNVPROC wglDXLockObjectsNV;
+	static PFNWGLDXUNLOCKOBJECTSNVPROC wglDXUnlockObjectsNV;
+	static UBOOL SUPPORTS_WGL_NV_DX_interop;
+
+	UBOOL  DXGISupportsTearing;
+	UBOOL  UsingDXGISwapchain;
+	DWORD  DXGISwapChainFlags;
+	void*  pD3D11Device;   // ID3D11Device*
+	void*  pDXGISwapChain; // IDXGISwapChain*
+	HANDLE hDXDevice;      // WGL DX interop device handle
+	HANDLE hDXBackBuffer;  // WGL DX interop backbuffer object handle
+	GLuint DXGIInteropTextureGL;
+	void*  DXGIInteropTextureD3D; // ID3D11Texture2D*
+	GLuint DXGIFramebuffer;
+	INT    DXGIWidth;
+	INT    DXGIHeight;
+# endif
 #else
 	SDL_GLContext glContext;
 	SDL_Window* Window;
@@ -650,6 +714,8 @@ class UXOpenGLRenderDevice : public URenderDevice
 	GLuint RenderColorTexture;
 	GLuint RenderColorMSAA;       // multisample color renderbuffer (UseAA only)
 	GLuint RenderResolvedFBO;     // single-sample resolve target (UseAA only)
+	GLuint RenderResolvedDepthAttachment; // single-sample depth/stencil for RenderResolvedFBO, so hit
+	                                       // testing can render directly into it instead of MSAA (UseAA only)
 	GLuint RenderDepthAttachment;
 	INT    RenderFBOWidth;
 	INT    RenderFBOHeight;
@@ -711,6 +777,12 @@ class UXOpenGLRenderDevice : public URenderDevice
 	bool	SupportsSSBO;
 	bool	SupportsGLSLInt64;
 	bool	SupportsClipDistance;
+	bool	IsAMD; // stijn: GL_VENDOR identifies this as an AMD/ATI GPU. These GPUs don't like how we use bindless textures in XOpenGLDrv
+
+	// STAT HARDWARE diagnostics
+	INT		NumResidentTexHandles;
+	INT		CachedTexturesByKind[CID_MAX + 1];
+	INT		CachedAtlasTextures;
 
 	//
 	// Framerate Limiter
@@ -746,6 +818,9 @@ class UXOpenGLRenderDevice : public URenderDevice
 	FLOAT StoredGamma;
 	UBOOL StoredOneXBlending;
 	UBOOL StoredActorXBlending;
+#if XOPENGL_DXGI
+	UBOOL StoredUsingDXGISwapchain;
+#endif
 	bool bIsOrtho;
 
 	//
@@ -766,6 +841,7 @@ class UXOpenGLRenderDevice : public URenderDevice
 		DWORD TriangleCycles;
 		DWORD Resample7777Cycles;
 		INT StallCount;
+		INT ResidentTexReuploads;	// Re-uploads (full or partial) of textures that already had a bindless handle, this frame
 	} Stats;
 
 	//
@@ -780,12 +856,53 @@ class UXOpenGLRenderDevice : public URenderDevice
 		INT MaxLevel;
 		GLuint Sampler;				// Sampler object
 		GLuint64 BindlessTexHandle;	// Bindless handle
+		BOOL BindlessTexResident;	// Tracked here so we don't need glIsTextureHandleResidentARB, which stalls threaded GL drivers
 		INT RealtimeChangeCount{};
 		// The PF_NoSmooth draws' sampler (nearest) and its bindless handle, made on the first such draw: the
 		// filter is the draw's, so one texture can be drawn smoothed and unsmoothed.
 		GLuint NoSmoothSampler;
 		GLuint64 NoSmoothBindlessTexHandle;
+		BOOL NoSmoothBindlessTexResident;
+		INT LastUsedFrame;			// TextureCacheFrame of the last SetTexture call for this texture (see EvictUnusedTextures)
 	};
+
+	// CacheID helpers
+	static bool IsAtlasCacheID(QWORD CacheID)
+	{
+#if UNREAL_TOURNAMENT_OLDUNREAL
+		return FStaticBspInfoBase::IsAtlasID(CacheID);
+#else
+		return false;
+#endif
+	}
+	// FixCacheID may add MASKED_TEXTURE_TAG to a CID_RenderTexture ID; undo only that case, since several
+	// other kinds (e.g. CID_RenderFogMap) legitimately have that bit set in their ECacheIDBase.
+	static INT GetCacheIDKind(QWORD CacheID)
+	{
+		const INT Kind = static_cast<INT>(CacheID & CID_MAX);
+		return Kind == (CID_RenderTexture | MASKED_TEXTURE_TAG) ? CID_RenderTexture : Kind;
+	}
+	// Lightmap-type textures that are only kept in our cache because Render handed them to us at some
+	// point. These are the ones EvictUnusedTextures may delete. We keep regular textures and atlases.
+	static bool IsEvictableCacheIDKind(INT Kind)
+	{
+		switch (Kind)
+		{
+			case CID_ShadowMap:
+			case CID_IlluminationMap:
+			case CID_StaticMap:
+			case CID_RenderFogMap:
+			case CID_DynamicMap:
+				return true;
+			default:
+				return false;
+		}
+	}
+
+	// Counts frames for texture eviction. Incremented once per Unlock().
+	INT TextureCacheFrame;
+	// Deletes lightmap-type dynamic textures that we haven't used for a while.
+	void EvictUnusedTextures();
 
 	// All currently cached textures.
 	TOpenGLMap<QWORD,FCachedTexture> LocalBindMap, *BindMap;
@@ -835,11 +952,16 @@ class UXOpenGLRenderDevice : public URenderDevice
 	public:
 		virtual void Bind() = 0;
 		virtual void Unbind() = 0;
+
+		// Gives up the binding point without touching GL state. Only safe when the caller is about to
+		// bind another buffer to the same target anyway.
+		virtual void ForgetBinding() = 0;
 	};
 
-	BoundBuffer* UBOPoint{};    // aka GL_UNIFORM_BUFFER
-	BoundBuffer* SSBOPoint{};   // aka GL_SHADER_STORAGE_BUFFER
-	BoundBuffer* ArrayPoint{};  // aka GL_ARRAY_BUFFER
+	BoundBuffer* UBOPoint{};      // aka GL_UNIFORM_BUFFER
+	BoundBuffer* SSBOPoint{};     // aka GL_SHADER_STORAGE_BUFFER
+	BoundBuffer* ArrayPoint{};    // aka GL_ARRAY_BUFFER
+	BoundBuffer* IndirectPoint{}; // aka GL_DRAW_INDIRECT_BUFFER
 
 	//
 	// A BufferObject describes a GPU-mapped buffer object. If we're using persistent
@@ -894,7 +1016,7 @@ class UXOpenGLRenderDevice : public URenderDevice
 		}
 
 		// Returns true if the currently active sub-buffer still has room for @ElementCount elements
-		bool CanBuffer(GLuint ElementCount)
+		bool CanBuffer(GLuint ElementCount) const
 		{
 			return static_cast<GLint>(SubBufferSize) - static_cast<GLint>(NextElemIndex) >= static_cast<GLint>(ElementCount);
 		}
@@ -920,10 +1042,47 @@ class UXOpenGLRenderDevice : public URenderDevice
 				this->Wait();
 				return true;
 			}
-			
-			glBufferData(BufferType, SubBufferSize * sizeof(T), nullptr, ExpectedUsage);
+
+			Orphan();
 			return true;
 		}
+
+		// Position-math-only rotation, no implicit wait -- caller is responsible for waiting on a
+		// shared fence (see ShaderProgramImpl::WaitRotation) before writing into the new sub-buffer.
+		// Used by buffers that always rotate in lockstep with siblings sharing one fence instead of
+		// each maintaining its own; Rotate(bool) above is untouched and still used where a buffer
+		// fences itself independently.
+		bool Rotate()
+		{
+			NextElemIndex = 0;
+			FirstUnbufferedElemIndex = 0;
+
+			if (bPersistentBuffer)
+			{
+				Index = (Index + 1) % SubBufferCount;
+				SubBufferOffset = Index * SubBufferSize;
+				return true;
+			}
+
+			Orphan();
+			return true;
+		}
+
+		GLuint GetIndex() const { return Index; }
+
+		// Non-persistent buffers only: gives the driver a fresh backing store so it doesn't have to wait for the GPU.
+		// Without DSA, this targets whatever is currently bound to BufferType!
+		void Orphan()
+		{
+			if (bUseDSA)
+				glNamedBufferData(BufferObjectName, SubBufferSize * sizeof(T), nullptr, ExpectedUsage);
+			else
+				glBufferData(BufferType, SubBufferSize * sizeof(T), nullptr, ExpectedUsage);
+		}
+
+		// True if uploads/orphaning go through glNamedBuffer(Sub)Data, i.e., they don't depend on
+		// which buffer is currently bound to BufferType
+		bool UsesDSA() const { return bUseDSA; }
 
 		T* GetElementPtr(GLuint ElemIndex)
 		{
@@ -937,6 +1096,15 @@ class UXOpenGLRenderDevice : public URenderDevice
 			return &Buffer[SubBufferOffset + NextElemIndex];
 		}
 
+		// Absolute index (i.e. relative to the whole buffer object, not just the currently active
+		// sub-buffer) of the element we're currently writing. This is the value a MultiDrawBuffer's
+		// StartDrawCall needs, and it's what a vertex's DrawID must equal to correctly index this
+		// buffer's contents from the GLSL side -- see MultiDrawBuffer::StartDrawCall.
+		GLuint CurrentAbsolutePosition() const
+		{
+			return SubBufferOffset + NextElemIndex;
+		}
+
 		T* GetLastElementPtr()
 		{
 			return &Buffer[SubBufferOffset + SubBufferSize - 1];
@@ -946,6 +1114,7 @@ class UXOpenGLRenderDevice : public URenderDevice
 		void GenerateVertexBuffer(UXOpenGLRenderDevice* RenDev)
 		{
 			BindingPoint = &RenDev->ArrayPoint;
+			bUseDSA = RenDev->UsingDSABufferUploads;
 			glGenBuffers(1, &BufferObjectName);
 			glGenVertexArrays(1, &VaoObjectName);
 		}
@@ -954,6 +1123,7 @@ class UXOpenGLRenderDevice : public URenderDevice
 		void GenerateSSBOBuffer(UXOpenGLRenderDevice* RenDev, const GLuint BindingIndex)
 		{
 			BindingPoint = &RenDev->SSBOPoint;
+			bUseDSA = RenDev->UsingDSABufferUploads;
 			this->BindingIndex = BindingIndex;
 			glGenBuffers(1, &BufferObjectName);
 			glBindBuffer(GL_SHADER_STORAGE_BUFFER, BufferObjectName);
@@ -965,6 +1135,7 @@ class UXOpenGLRenderDevice : public URenderDevice
 		void GenerateUBOBuffer(UXOpenGLRenderDevice* RenDev, const GLuint BindingIndex)
 		{
 			BindingPoint = &RenDev->UBOPoint;
+			bUseDSA = RenDev->UsingDSABufferUploads;
 			this->BindingIndex = BindingIndex;
 			glGenBuffers(1, &BufferObjectName);
 			glBindBuffer(GL_UNIFORM_BUFFER, BufferObjectName);
@@ -972,20 +1143,35 @@ class UXOpenGLRenderDevice : public URenderDevice
 			glBindBuffer(GL_UNIFORM_BUFFER, 0);
 		}
 
+		// Generates an indirect-draw command buffer (aka GL_DRAW_INDIRECT_BUFFER) for this buffer object.
+		// Not an indexed binding point, so unlike GenerateSSBOBuffer/GenerateUBOBuffer there's no
+		// glBindBufferBase step.
+		void GenerateIndirectBuffer(UXOpenGLRenderDevice* RenDev)
+		{
+			BindingPoint = &RenDev->IndirectPoint;
+			bUseDSA = RenDev->UsingDSABufferUploads;
+			glGenBuffers(1, &BufferObjectName);
+		}
+
 		// Creates a CPU-accessible mapping for this buffer
-		void MapVertexBuffer(bool Persistent, GLuint BufferSize)
+		void MapVertexBuffer(bool Persistent, GLuint BufferSize, bool UseInvalidation = false)
 		{
-			MapBuffer(GL_ARRAY_BUFFER, Persistent, BufferSize, VERTEX_BUFFER_USAGE_PATTERN);
+			MapBuffer(GL_ARRAY_BUFFER, Persistent, BufferSize, VERTEX_BUFFER_USAGE_PATTERN, UseInvalidation);
 		}
 
-		void MapSSBOBuffer(bool Persistent, GLuint BufferSize, GLenum ExpectedUsage=DRAWCALL_BUFFER_USAGE_PATTERN)
+		void MapSSBOBuffer(bool Persistent, GLuint BufferSize, GLenum ExpectedUsage=DRAWCALL_BUFFER_USAGE_PATTERN, bool UseInvalidation = false)
 		{
-			MapBuffer(GL_SHADER_STORAGE_BUFFER, Persistent, BufferSize, ExpectedUsage);
+			MapBuffer(GL_SHADER_STORAGE_BUFFER, Persistent, BufferSize, ExpectedUsage, UseInvalidation);
 		}
 
-		void MapUBOBuffer(bool Persistent, GLuint BufferSize, GLenum ExpectedUsage=DRAWCALL_BUFFER_USAGE_PATTERN)
+		void MapUBOBuffer(bool Persistent, GLuint BufferSize, GLenum ExpectedUsage=DRAWCALL_BUFFER_USAGE_PATTERN, bool UseInvalidation = false)
 		{
-			MapBuffer(GL_UNIFORM_BUFFER, Persistent, BufferSize, ExpectedUsage);
+			MapBuffer(GL_UNIFORM_BUFFER, Persistent, BufferSize, ExpectedUsage, UseInvalidation);
+		}
+
+		void MapIndirectBuffer(bool Persistent, GLuint BufferSize, GLenum ExpectedUsage=DRAWCALL_BUFFER_USAGE_PATTERN, bool UseInvalidation = false)
+		{
+			MapBuffer(GL_DRAW_INDIRECT_BUFFER, Persistent, BufferSize, ExpectedUsage, UseInvalidation);
 		}
 
 		// Binds and unbinds the buffer so we can write to it
@@ -994,8 +1180,9 @@ class UXOpenGLRenderDevice : public URenderDevice
 			if (bBound)
 				return;
 
+			// No need to bind 0 first since we're binding over it right away
 			if (*BindingPoint)
-				(*BindingPoint)->Unbind();
+				(*BindingPoint)->ForgetBinding();
 			if (BufferType == GL_ARRAY_BUFFER)
 				glBindVertexArray(VaoObjectName);
 			glBindBuffer(BufferType, BufferObjectName);
@@ -1008,6 +1195,12 @@ class UXOpenGLRenderDevice : public URenderDevice
 			if (!bBound)
 				return;
 			glBindBuffer(BufferType, 0);
+			bBound = false;
+			*BindingPoint = nullptr;
+		}
+
+		void ForgetBinding()
+		{
 			bBound = false;
 			*BindingPoint = nullptr;
 		}
@@ -1027,6 +1220,11 @@ class UXOpenGLRenderDevice : public URenderDevice
 			bInputLayoutCreated = true;
 		}
 
+		// Raw GL names, needed when a second VAO wants to reference this buffer's VBO as one of its
+		// own attribute sources (see DrawGouraudProgram's dual-VAO normals setup).
+		GLuint GetBufferObjectName() const { return BufferObjectName; }
+		GLuint GetVaoObjectName() const { return VaoObjectName; }
+
 		void RebindBufferBase(const GLuint BindingIndex)
 		{
 			Bind();
@@ -1042,20 +1240,36 @@ class UXOpenGLRenderDevice : public URenderDevice
 		//
 		void BufferData(bool Replace)
 		{
-			const auto UnbufferedRegionOffset = Replace ? 0 : UnbufferedRegionOffsetBytes();
-			const auto Size = SizeBytes() - UnbufferedRegionOffset;
-
 			// stijn: the drivers for these platforms can't deal with the way we use glBufferSubData
 #if MACOSX || __LINUX_ARM__ || __LINUX_ARM64__
 			Replace = true;
 #endif
 
+			const auto UnbufferedRegionOffset = Replace ? 0 : UnbufferedRegionOffsetBytes();
+			const auto Size = SizeBytes() - UnbufferedRegionOffset;
+
 			if (!bPersistentBuffer)
 			{
 				if (Replace)
-					glBufferData(BufferType, Size, Buffer, ExpectedUsage);
+				{
+					if (bUseDSA)
+						glNamedBufferData(BufferObjectName, Size, Buffer, ExpectedUsage);
+					else
+						glBufferData(BufferType, Size, Buffer, ExpectedUsage);
+				}
 				else
-					glBufferSubData(BufferType, UnbufferedRegionOffset, Size, &Buffer[FirstUnbufferedElemIndex]);
+				{
+					// stijn: we're about to fully overwrite [UnbufferedRegionOffset, UnbufferedRegionOffset+Size),
+					// a range we've never written since the last orphan/Rotate(). If we let the driver know that,
+					// it can skip synchronizing this glBufferSubData call against GPU reads of this range.
+					// This can improve performance on some drivers.
+					if (bUseInvalidation && Size > 0)
+						glInvalidateBufferSubData(BufferObjectName, UnbufferedRegionOffset, Size);
+					if (bUseDSA)
+						glNamedBufferSubData(BufferObjectName, UnbufferedRegionOffset, Size, &Buffer[FirstUnbufferedElemIndex]);
+					else
+						glBufferSubData(BufferType, UnbufferedRegionOffset, Size, &Buffer[FirstUnbufferedElemIndex]);
+				}
 			}
 			else
 			{
@@ -1086,7 +1300,7 @@ class UXOpenGLRenderDevice : public URenderDevice
 			Buffer = nullptr;
 
 			if (VaoObjectName)
-				glDeleteBuffers(1, &VaoObjectName);
+				glDeleteVertexArrays(1, &VaoObjectName);
 			if (BufferObjectName)
 				glDeleteBuffers(1, &BufferObjectName);
 
@@ -1135,7 +1349,7 @@ class UXOpenGLRenderDevice : public URenderDevice
 		GLuint NextElemIndex{};				// Index of the next buffer element we're going to write within the currently active sub-buffer (relative to the start of the sub-buffer)
 
 	private:
-		void MapBuffer(GLenum Target, bool Persistent, GLuint BufferSize, GLenum _ExpectedUsage)
+		void MapBuffer(GLenum Target, bool Persistent, GLuint BufferSize, GLenum _ExpectedUsage, bool UseInvalidation = false)
 		{
 			// stijn: NOTE: nvidia persistent buffers seem to be coherent by default!
 			constexpr GLbitfield PersistentBufferFlags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
@@ -1143,7 +1357,11 @@ class UXOpenGLRenderDevice : public URenderDevice
 			SubBufferSize = BufferSize;
 			BufferType = Target;
 			ExpectedUsage = _ExpectedUsage;
-				
+
+			// Invalidation only makes sense for the non-persistent glBufferSubData path -- persistent
+			// buffers are synchronized explicitly via fences instead (see Lock/Wait)
+			bUseInvalidation = UseInvalidation && !Persistent;
+
 			// Allocate and pin buffers
 			bPersistentBuffer = Persistent;
 			if (bPersistentBuffer)
@@ -1174,7 +1392,9 @@ class UXOpenGLRenderDevice : public URenderDevice
 		GLuint BufferObjectName{};		// OpenGL name of the buffer object
 		GLuint VaoObjectName{};			// (Optional) OpenGL name of the VAO we associated with the buffer
 		bool   bPersistentBuffer{};     // true if we persistently map this buffer into system RAM
-		GLenum ExpectedUsage{};			// 
+		bool   bUseDSA{};               // true if we upload/orphan with glNamedBuffer(Sub)Data
+		bool   bUseInvalidation{};      // true if we should hint the driver that partial updates can discard old contents
+		GLenum ExpectedUsage{};			//
 
 		//
 		// Buffer dimensions
@@ -1189,8 +1409,21 @@ class UXOpenGLRenderDevice : public URenderDevice
 		GLuint BindingIndex{};
 	};
     
+	// Layout mandated by the GL spec for glMultiDrawArraysIndirect: 4x GLuint, {count, instanceCount,
+	// first, baseInstance}. BaseInstance is always 0 here -- this renderer's per-draw indexing is the
+	// emulated DrawID vertex attribute (baked from ParametersBuffer's absolute position at write time),
+	// not gl_InstanceID/gl_BaseInstance.
+	struct DrawArraysIndirectCommand
+	{
+		GLuint Count;
+		GLuint InstanceCount;
+		GLuint First;
+		GLuint BaseInstance;
+	};
+	static_assert(sizeof(DrawArraysIndirectCommand) == 16, "Invalid indirect command size");
+
 	//
-	// Helper class for glMultiDrawArrays batching
+	// Helper class for glMultiDrawArrays / glMultiDrawArraysIndirect batching
 	//
 	class MultiDrawBuffer
 	{
@@ -1199,37 +1432,100 @@ class UXOpenGLRenderDevice : public URenderDevice
 		{
 			FirstArray.AddZeroed(1024);
 			CountArray.AddZeroed(1024);
+			Capacity = 1024;
 		}
 
 		MultiDrawBuffer(INT MaxMultiDraw)
 		{
 			FirstArray.AddZeroed(MaxMultiDraw);
 			CountArray.AddZeroed(MaxMultiDraw);
+			Capacity = MaxMultiDraw;
 		}
 
-		void StartDrawCall() { FirstArray(TotalCommands) = TotalVertices + FirstVertexOffset; }
+		// @AbsoluteFirstVertex must be the absolute position (SubBufferOffset + NextElemIndex) of
+		// the shared VertBuffer at the moment this draw's vertices are about to be written --
+		// callers no longer get this for free from internal relative counters, because multiple
+		// MultiDrawBuffers can now interleave writes into the same shared VertBuffer/ParametersBuffer
+		// (see MultiSpecializationShaderProgramImpl), and a relative counter would go stale the
+		// instant another MultiDrawBuffer's writes advanced the shared cursor in between.
+		void StartDrawCall(GLint AbsoluteFirstVertex)
+		{
+			FirstArray(TotalCommands) = AbsoluteFirstVertex;
+			if (bUseIndirect)
+			{
+				auto* Cmd = CommandBuffer.GetCurrentElementPtr();
+				Cmd->First = AbsoluteFirstVertex;
+				Cmd->InstanceCount = 1;
+				Cmd->BaseInstance = 0;
+			}
+		}
 
 		void EndDrawCall(INT Vertices)
 		{
 			CountArray(TotalCommands) = Vertices;
+			if (bUseIndirect)
+			{
+				// Same slot StartDrawCall just wrote -- CommandBuffer's cursor hasn't moved yet.
+				CommandBuffer.GetCurrentElementPtr()->Count = Vertices;
+				CommandBuffer.Advance(1);
+			}
 			TotalVertices += Vertices;
 			TotalCommands++;
 		}
 
-		bool IsFull() const { return TotalCommands + 1 >= FirstArray.Num(); }
-
-		void Reset(INT NewFirstVertexOffset = 0, INT NewBaseInstanceOffset = 0)
-		{
-			TotalCommands = TotalVertices = 0;
-			FirstVertexOffset = NewFirstVertexOffset;
-			BaseInstanceOffset = NewBaseInstanceOffset;
+		bool IsFull() const 
+		{ 
+			return TotalCommands + 1 >= FirstArray.Num() || 
+				// Also full when the current sub-buffer of our indirect command buffer has no room left
+				(bUseIndirect && !CommandBuffer.CanBuffer(1)); 
 		}
 
-		glm::uint GetDrawID() const { return TotalCommands + BaseInstanceOffset; }
+		bool UsesIndirect() const { return bUseIndirect; }
+
+		void Reset()
+		{
+			TotalCommands = TotalVertices = 0;
+		}
+
+		// Lazily allocates the persistently-mapped GL_DRAW_INDIRECT_BUFFER this MultiDrawBuffer will
+		// submit commands from. Mirrors how FirstArray/CountArray are already owned 1:1 by this
+		// instance -- each MultiDrawBuffer (the single ShaderProgram::DrawBuffer, or one of the 8
+		// pooled SpecializationBatch::DrawBuffers) gets its own small buffer rather than sharing one
+		// across a shader, because glMultiDrawArraysIndirect requires its commands to be contiguous,
+		// and multiple pooled batches routinely interleave writes into shared buffers otherwise.
+		void MapCommandBuffer(UXOpenGLRenderDevice* RenDev)
+		{
+			if (CommandBuffer.Buffer)
+				return;
+			CommandBuffer.GenerateIndirectBuffer(RenDev);
+			CommandBuffer.MapIndirectBuffer(RenDev->UsingPersistentBuffers, Capacity, DRAWCALL_BUFFER_USAGE_PATTERN, RenDev->UseBufferInvalidation);
+			bUseIndirect = true;
+		}
+
+		void UnmapCommandBuffer()
+		{
+			CommandBuffer.DeleteBuffer();
+			bUseIndirect = false;
+		}
 
 		void Draw(GLenum Mode, UXOpenGLRenderDevice* RenDev)
 		{
-			if (glMultiDrawArrays)
+			if (bUseIndirect)
+			{
+				CommandBuffer.Bind();
+				CommandBuffer.BufferData(false);
+				// Only this MultiDrawBuffer writes into its CommandBuffer, so this draw's commands are
+				// the last TotalCommands elements before the write cursor. Submit from there instead of
+				// from the start of the sub-buffer: the cursor no longer resets after every Draw(), so
+				// later draws append behind this one rather than overwriting what the GPU may still be
+				// reading. That means no per-Draw() fence and wait (one glFenceSync + glClientWaitSync
+				// for every Tile flush); the sub-buffer is only rotated together with VertBuffer/
+				// ParametersBuffer under their shared fence -- see ShaderProgramImpl::Flush and IsFull().
+				const GLuint Start = CommandBuffer.CurrentAbsolutePosition() - static_cast<GLuint>(TotalCommands);
+				glMultiDrawArraysIndirect(Mode, (const void*)(uintptr_t)(Start * sizeof(DrawArraysIndirectCommand)),
+										   TotalCommands, sizeof(DrawArraysIndirectCommand));
+			}
+			else if (glMultiDrawArrays)
 			{
 				glMultiDrawArrays(Mode, &FirstArray(0), &CountArray(0), TotalCommands);
 			}
@@ -1253,8 +1549,10 @@ class UXOpenGLRenderDevice : public URenderDevice
 
 		INT TotalVertices{};
 		INT TotalCommands{};
-		INT BaseInstanceOffset{};
-		INT FirstVertexOffset{};
+
+		BufferObject<DrawArraysIndirectCommand> CommandBuffer;
+		GLuint Capacity{};      // == FirstArray.Num(), remembered for MapCommandBuffer
+		bool   bUseIndirect{};  // cached once, in MapCommandBuffer()
 	};
 
 	//
@@ -1308,38 +1606,68 @@ class UXOpenGLRenderDevice : public URenderDevice
 		public:
         enum
         {
-            OPT_None				 = 0x000000,
+            OPT_None				 = 0x00000000,
 
 			// Texture types enabled in the renderer config
-			OPT_DetailTextures       = 0x000001,
-			OPT_MacroTextures        = 0x000002,
-			OPT_EnvironmentMaps		 = 0x000004,
-			OPT_BumpMaps			 = 0x000008,
-			OPT_HeightMaps			 = 0x000010,
+			OPT_DetailTextures       = 0x00000001,
+			OPT_MacroTextures        = 0x00000002,
+			OPT_EnvironmentMaps		 = 0x00000004,
+			OPT_BumpMaps			 = 0x00000008,
+			OPT_HeightMaps			 = 0x00000010,
 
 			// Features enabled in the renderer config
-			OPT_DistanceFog			 = 0x000020,
-			OPT_SimulateMultiPass    = 0x000040,
-			OPT_HWLighting           = 0x000080,
+			OPT_DistanceFog			 = 0x00000020,
+			OPT_SimulateMultiPass    = 0x00000040,
+			OPT_HWLighting           = 0x00000080,
 
 			// Hardware/driver capabilities we're using
-			OPT_GLCore               = 0x000100,
-			OPT_GLES                 = 0x000200,
-			OPT_GeometryShaders      = 0x000400,
-			OPT_BindlessTextures     = 0x000800,
-			OPT_PersistentBuffers    = 0x001000,
-			OPT_ShaderDrawParameters = 0x002000,
-			OPT_ClipDistance         = 0x004000,
+			OPT_GLCore               = 0x00000100,
+			OPT_GLES                 = 0x00000200,
+			OPT_GeometryShaders      = 0x00000400,
+			OPT_BindlessTextures     = 0x00000800,
+			OPT_PersistentBuffers    = 0x00001000,
+			OPT_ShaderDrawParameters = 0x00002000,
+			OPT_ClipDistance         = 0x00004000,
 
 			// Enabled editor-specific code
-			OPT_Editor				 = 0x008000,
+			OPT_Editor				 = 0x00008000,
+
+			// Per-drawcall texture types we're actually going to use
+			// in the shader. By specializing the shader for these,
+			// we can avoid branching on non-dynamically uniform expressions.
+			// This is a huge deal for performance on most drivers.
+			OPT_HasLightMap			 = 0x00010000,
+			OPT_HasFogMap			 = 0x00020000,
+			OPT_HasDetailTexture	 = 0x00040000,
+			OPT_HasMacroTexture		 = 0x00080000,
+			OPT_HasBumpMap			 = 0x00100000,
+			OPT_HasEnvironmentMap	 = 0x00200000,
+			OPT_HasHeightMap		 = 0x00400000,
+
+			// Per-drawcall poly-flag-derived render modes we're actually going to use in the shader.
+			// Same idea as the OPT_HasXXX texture options above, just for the blend/masking logic
+			// instead of texture layers. Only defined for flags we've verified are actually branched
+			// on somewhere in the shader source.
+			OPT_IsMasked			 = 0x00800000,
+			OPT_IsAlphaBlended		 = 0x01000000,
+			OPT_IsModulated			 = 0x02000000,
+			OPT_IsTranslucent		 = 0x04000000,
+			OPT_IsRenderFog			 = 0x08000000,
+			OPT_IsUnlit				 = 0x10000000,
+
+			// Set when OPT_HasXXX texture-layer bits above were force-set beyond what this
+			// draw's own surface data implies (uber-shader specializations for translucent
+			// draws, see DrawComplexSurface/PrepareGouraudCall). Tells the shader to guard
+			// each texture-layer block with a runtime check of the per-draw DrawFlags instead
+			// of trusting the compile-time OPT_HasXXX bit.
+			OPT_RuntimeTextureLayers = 0x20000000,
 
 			// WebGL 2 / GLES 3.0 (plain varyings, #version 300 es); set together with OPT_GLES in the ES_WEBGL
 			// profile.
-			OPT_GLES_WEBGL           = 0x010000,
+			OPT_GLES_WEBGL           = 0x40000000,
 
 			// Lightmaps sampled with the cubic B-spline filter (UseBicubicLightmaps)
-			OPT_BicubicLightMaps     = 0x020000
+			OPT_BicubicLightMaps     = 0x80000000
         };
 
 		ShaderCompilationOptions(DWORD ShaderOptions)
@@ -1355,7 +1683,8 @@ class UXOpenGLRenderDevice : public URenderDevice
         void SetOption(DWORD Option);
         void UnsetOption(DWORD Option);
         bool HasOption(DWORD Option) const;
-        
+        DWORD GetMask() const { return OptionsMask; }
+
         friend DWORD GetTypeHash(const ShaderCompilationOptions& Options)
         {
             return Options.OptionsMask;
@@ -1412,6 +1741,26 @@ class UXOpenGLRenderDevice : public URenderDevice
 		// Which options can prompt a recompilation of this shader?
 		ShaderCompilationOptions					RelevantSpecializationOptions;
 
+		// Every specialization we've compiled or loaded for this shader so far.
+		// We use the specialization options (see the ShaderCompilationOptions enum above)
+		// as the key.
+		TOpenGLMap<DWORD, CompiledShader*>			SpecializationCache;
+
+		// Lets each shader's draw path (DrawComplexSurface, PrepareGouraudCall, DrawTile, ...) skip
+		// rebuilding its RequiredOptions from scratch on every draw call. A cache hit requires BOTH:
+		//   - LastPerDrawSignature: a cheap DWORD fingerprint of the per-draw inputs (which texture
+		//     layers are present on this surface/mesh/tile, and which poly-flag-derived render modes
+		//     apply) that determine the per-draw bits of the specialization.
+		//   - LastRendererConfigOptions: the renderer-config-derived subset of the specialization's
+		//     Options -- i.e. CurrentSpecialization->Options with the per-draw bits masked out. This
+		//     only changes when RecompileShader runs (see SetOptionsForRendererConfig), never as a
+		//     side effect of switching specializations for per-draw reasons.
+		// On a hit, LastResolvedOptions (the full renderer-config + per-draw Options we computed last
+		// time) is reused directly instead of being rebuilt.
+		DWORD										LastPerDrawSignature{ 0xFFFFFFFFu };
+		ShaderCompilationOptions					LastRendererConfigOptions{ 0xFFFFFFFFu };
+		ShaderCompilationOptions					LastResolvedOptions;
+
 		MultiDrawBuffer								DrawBuffer;
 		const TCHAR*                                ShaderName{};
 		UXOpenGLRenderDevice*                       RenDev{};
@@ -1447,6 +1796,21 @@ class UXOpenGLRenderDevice : public URenderDevice
 		// Recompile/respecialize the shader after the renderer options change
 		void RecompileShader(ShaderCompilationOptions Options);
 
+		// Makes the specialization matching @Options current, compiling and caching it first if we
+		// haven't built it before. Returns true if this actually changed the active specialization
+		// (i.e., callers that need to flush pending batched draws on a program switch should check this).
+		bool SelectSpecialization(ShaderCompilationOptions Options);
+
+		// Looks up (or lazily compiles and caches) the specialization matching @Options, WITHOUT
+		// making it current -- no CurrentSpecialization/glUseProgram side effect on a cache hit.
+		// A fresh compile still needs a transient glUseProgram+BindShaderState (BindShaderState's
+		// uniform/sampler calls aren't DSA and implicitly target whatever's currently bound), but
+		// that only happens once per specialization per session, not on every lookup. Used by
+		// MultiSpecializationShaderProgramImpl to resolve a specialization for buffering without
+		// switching the GL program away from whatever's actually being drawn right now. Returns
+		// nullptr if this shader has no vertex/fragment shader functions to build with.
+		CompiledShader* GetOrBuildSpecialization(ShaderCompilationOptions Options);
+
 		//
 		// Compilation support
 		//
@@ -1464,8 +1828,14 @@ class UXOpenGLRenderDevice : public URenderDevice
 		// Links the shader program after compiling all of its functions
 		bool LinkShaderProgram(GLuint ShaderProgramObject) const;
 
-		// Completely deletes/unmaps this shader
-		void DeleteShader();
+		// Detaches and deletes the GL program object (and its attached shader stages) for @Shader.
+		// Does not delete @Shader itself -- the caller (usually ClearSpecializationCache) owns that.
+		void DeleteCompiledShader(CompiledShader* Shader);
+
+		// Deletes every specialization we've compiled (including CurrentSpecialization) and empties
+		// the cache. Called when we tear down the shader entirely, or when renderer
+		// options change and invalidate every cached variant.
+		void ClearSpecializationCache();
 
 		// Used to describe the layout of the drawcall parameters		
 		static void EmitDrawCallParametersHeader(const DrawCallParameterInfo* Info, FShaderWriterX& Out, ShaderProgram* Program, INT BufferBindingIndex, bool UseSSBO, bool EmitGetters);
@@ -1494,6 +1864,16 @@ class UXOpenGLRenderDevice : public URenderDevice
 
 		// Dispatches buffered data. If @Rotate is true, we switch to a different (part of a) vertex and parameters buffer before returning
 		virtual void Flush(bool Rotate = false) = 0;
+
+		// Does this program have any buffered-but-undrawn data pending right now? Default is "my
+		// single DrawBuffer has commands in it"; MultiSpecializationShaderProgramImpl overrides
+		// this to check its whole pool of pending specialization batches instead.
+		virtual bool HasPendingData() const { return DrawBuffer.TotalCommands > 0; }
+
+		// Bitmask of the texture units (see TextureIndices) that buffered-but-undrawn draws sample
+		// from. Rebinding a texture unit that's not in this mask doesn't require a flush. The default
+		// is conservative: if we have any pending data at all, assume it uses every unit.
+		virtual DWORD GetPendingTextureUnits() const { return HasPendingData() ? ~0u : 0u; }
 	};
 
 	// Base class for shader implementations
@@ -1513,9 +1893,9 @@ class UXOpenGLRenderDevice : public URenderDevice
 
 		virtual ~ShaderProgramImpl()
 		{
-			DeleteShader();
+			ClearSpecializationCache();
 			UnmapBuffers();
-		}		
+		}
 
 		virtual void Flush(bool Rotate)
 		{
@@ -1528,15 +1908,7 @@ class UXOpenGLRenderDevice : public URenderDevice
 #if MACOSX || __LINUX_ARM__ || __LINUX_ARM64__
 			Rotate = true;
 #endif
-#ifdef __EMSCRIPTEN__
-			// Not on WebGL: it refuses a draw whose uniform buffer is smaller than the block, and a whole fill sizes the
-			// parameters buffer to the batch.
-			const bool ReplaceWhole = false;
-#else
-			// The same on an OpenGL ES context: a glBufferSubData into a buffer that queued draws still read makes
-			// those drivers copy the buffer or wait.
-			const bool ReplaceWhole = RenDev->IsES();
-#endif
+			const bool ReplaceWhole = RenDev->ReplaceWholeBuffers();
 			if (ReplaceWhole)
 				Rotate = true;
 
@@ -1548,13 +1920,16 @@ class UXOpenGLRenderDevice : public URenderDevice
 				memcpy(&DrawCallParams, In, sizeof(DrawCallParamsType));
 			}
 
+			// We might have to rebind the parameters buffer here because things like PushClipPlane and
+			// PopClipPlane can temporarily bind another UBO. Only matters for the upload though, so not
+			// needed with DSA.
+			if (!ParametersBuffer.UsesDSA())
+				ParametersBuffer.Bind();
+
 			if (HavePendingData)
 			{
 				VertBuffer.BufferData(ReplaceWhole);
 
-				// We might have to rebind the parameters buffer here because things like PushClipPlane and
-				// PopClipPlane can temporarily bind another UBO.
-				ParametersBuffer.Bind();
 				ParametersBuffer.BufferData(ReplaceWhole);
 
 				// Issue the draw call
@@ -1563,31 +1938,84 @@ class UXOpenGLRenderDevice : public URenderDevice
 
 			if (Rotate)
 			{
-				// Now switch to a different parameters and vertex buffers so we don't stomp on 
-				// the data the GPU is using
-				ParametersBuffer.Lock();
-				ParametersBuffer.Rotate(true);
+				// One shared fence pair for both buffers -- they only ever rotate together, so a
+				// single fence (which marks a point in the command stream, not a specific buffer)
+				// covers both instead of each maintaining its own Sync[]/Lock()/Wait() cycle.
+				LockRotation(ParametersBuffer.GetIndex());   // pre-rotation index, same for both buffers
+
+				ParametersBuffer.Rotate();                   // position math only, no wait
+				VertBuffer.Rotate();                         // position math only, no wait
+
+				// The indirect command buffer rotates in lockstep too, covered by the same fence
+				if (DrawBuffer.UsesIndirect())
+				{
+					if (!DrawBuffer.CommandBuffer.UsesDSA())
+						DrawBuffer.CommandBuffer.Bind();
+					DrawBuffer.CommandBuffer.Rotate();       // position math only, no wait
+				}
+
+				// MUST happen before any write into the freshly-rotated sub-buffers below.
+				WaitRotation(VertBuffer.GetIndex());         // post-rotation index, same for both buffers
 
 				// Make sure the new parameters buffer starts with the drawcall parameters of the
 				// call latest drawcall
 				auto Out = ParametersBuffer.GetCurrentElementPtr();
 				memcpy(Out, &DrawCallParams, sizeof(DrawCallParamsType));
-
-				VertBuffer.Lock();
-				VertBuffer.Rotate(true);
 			}
 
-			// Reset the multidraw buffer. Note that the Rotate() calls above might simply switch to an
-			// unused part of the same SSBO/VBO we were already using, so we need to make sure the draw
-			// buffer checks which offsets we're going to start from next
-			DrawBuffer.Reset(
-				VertBuffer.SubBufferOffset + VertBuffer.NextElemIndex,
-				ParametersBuffer.SubBufferOffset + ParametersBuffer.NextElemIndex);
+			// Reset the multidraw buffer. Absolute buffer positions for the next draw calls are
+			// computed fresh at write time (see MultiDrawBuffer::StartDrawCall), so there's no
+			// baseline to recompute here even though Rotate() above might have switched to an
+			// unused part of the same SSBO/VBO we were already using.
+			DrawBuffer.Reset();
+		}
+
+		// Inserts one fence covering every buffer (VertBuffer/ParametersBuffer, and for the pooled
+		// subclass CommandBuffer/NormalsBuffer) that rotates together in the same Flush(true) call --
+		// a GL fence marks a point in the command stream, not a specific buffer, so one fence per
+		// rotation event is equivalent to the N independent ones it replaces.
+		void LockRotation(GLuint Index)
+		{
+			if (!RotationSync)
+				return;
+			if (RotationSync[Index]) // may already have been consumed by WaitRotation()
+				glDeleteSync(RotationSync[Index]);
+			RotationSync[Index] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+		}
+
+		// Blocks until the GPU has signaled sub-buffer slot @Index is free for the CPU to reuse.
+		// MUST be called before writing anything new into that slot in any of the lockstep buffers.
+		//
+		// Once a fence has been seen signaled, we delete it and clear its slot: the sub-buffer stays
+		// free until the next LockRotation() on this index puts a new fence there, so any further
+		// WaitRotation() on it (e.g. every ActivateShader() while we're still writing into this same
+		// sub-buffer) returns immediately without making a GL call. 
+		// Claude says this is a crucial optimization for Mesa's glthread, because glClientWaitSync 
+		// is a synchronous call that makes the app thread wait for the glthread to drain the whole 
+		// queue first, so glClientWaitSync()s that return GL_ALREADY_SIGNALED are unexpected
+		// performance killers.
+		void WaitRotation(GLuint Index)
+		{
+			if (!RotationSync || !RotationSync[Index])
+				return;
+			while (1)
+			{
+				GLenum WaitReturn = glClientWaitSync(RotationSync[Index], GL_SYNC_FLUSH_COMMANDS_BIT, 1);
+				if (WaitReturn == GL_ALREADY_SIGNALED || WaitReturn == GL_CONDITION_SATISFIED)
+					break;
+				if (WaitReturn == GL_WAIT_FAILED)
+				{
+					GWarn->Logf(TEXT("XOpenGL: glClientWaitSync[%i] GL_WAIT_FAILED"), Index);
+					break;
+				}
+			}
+			glDeleteSync(RotationSync[Index]);
+			RotationSync[Index] = nullptr;
 		}
 
 		virtual void ActivateShader()
 		{
-			VertBuffer.Wait();
+			WaitRotation(VertBuffer.GetIndex());
 			VertBuffer.Bind();
 			ParametersBuffer.Bind();
 			UseShader();
@@ -1603,9 +2031,15 @@ class UXOpenGLRenderDevice : public URenderDevice
 			if (!VertBuffer.Buffer)
 			{
 				VertBuffer.GenerateVertexBuffer(RenDev);
-				VertBuffer.MapVertexBuffer(RenDev->UsingPersistentBuffers, VertexBufferSize);
+				VertBuffer.MapVertexBuffer(RenDev->UsingPersistentBuffers, VertexBufferSize, RenDev->UseBufferInvalidation);
 				VertBuffer.Bind();
 				CreateInputLayout();
+
+				if (RenDev->UsingPersistentBuffers)
+				{
+					RotationSync = new GLsync[NUMBUFFERS];
+					memset(RotationSync, 0, sizeof(GLsync) * NUMBUFFERS);
+				}
 			}
 
 			if (!ParametersBuffer.Buffer)
@@ -1614,33 +2048,433 @@ class UXOpenGLRenderDevice : public URenderDevice
 				{
 					ParametersBufferSize = Min<INT>(ParametersBufferSize, (RenDev->MaxSSBOBlockSize / sizeof(DrawCallParams) / (RenDev->UsingPersistentBuffers ? NUMBUFFERS : 1)));
 					ParametersBuffer.GenerateSSBOBuffer(RenDev, ParametersBufferBindingIndex);
-					ParametersBuffer.MapSSBOBuffer(RenDev->UsingPersistentBuffers, ParametersBufferSize, DRAWCALL_BUFFER_USAGE_PATTERN);
+					ParametersBuffer.MapSSBOBuffer(RenDev->UsingPersistentBuffers, ParametersBufferSize, DRAWCALL_BUFFER_USAGE_PATTERN, RenDev->UseBufferInvalidation);
 				}
 				else
 				{
 					ParametersBufferSize = Min<INT>(ParametersBufferSize, GetMaximumUniformBufferSize(ParametersInfo) / (RenDev->UsingPersistentBuffers ? NUMBUFFERS : 1));
 					ParametersBuffer.GenerateUBOBuffer(RenDev, ParametersBufferBindingIndex);
-					ParametersBuffer.MapUBOBuffer(RenDev->UsingPersistentBuffers, ParametersBufferSize, DRAWCALL_BUFFER_USAGE_PATTERN);
+					ParametersBuffer.MapUBOBuffer(RenDev->UsingPersistentBuffers, ParametersBufferSize, DRAWCALL_BUFFER_USAGE_PATTERN, RenDev->UseBufferInvalidation);
 				}
 			}
+
+			if (RenDev->UsingIndirectDraw)
+				DrawBuffer.MapCommandBuffer(RenDev);
 		}
 
 		virtual void UnmapBuffers()
 		{
+			if (RenDev->UsingIndirectDraw)
+				DrawBuffer.UnmapCommandBuffer();
 			VertBuffer.DeleteBuffer();
 			ParametersBuffer.DeleteBuffer();
+
+			delete[] RotationSync;
+			RotationSync = nullptr;
 		}
 
 		// Templated member data
 		DrawCallParamsType                          DrawCallParams;
 		BufferObject<DrawCallParamsType>            ParametersBuffer;
 		BufferObject<VertexType>                    VertBuffer;
+		GLsync*                                     RotationSync{};   // shared fence array; one per NUMBUFFERS slot
+	};
+
+	// Extends ShaderProgramImpl to let ONE shader accumulate pending draws for MULTIPLE
+	// specializations (different compiled GLSL variants of the same shader, resolved via
+	// GetOrBuildSpecialization) at once, all writing into the same shared VertBuffer/
+	// ParametersBuffer -- vertex format and DrawCallParameters layout are identical across every
+	// specialization of a given shader (see EmitDrawCallParametersHeader), so this is safe. Used
+	// by DrawComplexProgram/DrawGouraudProgram so a run of draws that keeps switching between a
+	// handful of specializations (e.g. lightmapped vs. non-lightmapped BSP faces) doesn't force a
+	// flush on every switch -- only when something (blend state, non-opaque draw order, capacity)
+	// actually requires it. See DrawComplexSurface/PrepareGouraudCall for the call-site logic.
+	template
+	<
+		typename VertexType,
+		typename DrawCallParamsType
+	>
+		class MultiSpecializationShaderProgramImpl : public ShaderProgramImpl<VertexType, DrawCallParamsType>
+	{
+	public:
+		using Base = ShaderProgramImpl<VertexType, DrawCallParamsType>;
+
+		MultiSpecializationShaderProgramImpl(const TCHAR* Name, UXOpenGLRenderDevice* RenDev)
+			: Base(Name, RenDev)
+		{
+		}
+
+		// A specialization's pending, not-yet-drawn draw calls. Multiple of these can be alive at
+		// once, all referencing the same shared VertBuffer/ParametersBuffer -- only the {First,
+		// Count} command list is per-batch.
+		struct SpecializationBatch
+		{
+			CompiledShader* Specialization{};
+			// Deliberately much smaller than MultiDrawBuffer's 1024-entry default: this cap exists
+			// so a single specialization being drawn a lot in a row still gets flushed sometimes
+			// (freeing GPU-visible memory pressure and giving other pending batches a chance to
+			// draw), not because we expect it to matter for typical scenes.
+			MultiDrawBuffer DrawBuffer{ 1024 };
+		};
+
+		static constexpr INT PoolSize = 8;
+		SpecializationBatch PendingBatches[PoolSize];
+
+		// The batch most recently selected for writing. Mirrors how CurrentSpecialization already
+		// works as a member rather than a threaded-through return value. IMPORTANT: any code path
+		// that calls Flush() must call SelectBatch() again afterward before writing more data --
+		// Flush() clears every batch's Specialization field, so ActiveBatch after a flush points
+		// at valid but logically-empty memory, not the batch the caller thinks it's still writing.
+		SpecializationBatch* ActiveBatch{};
+
+		// True if some batch OTHER than @Except currently has pending (undrawn) draws. Used to
+		// decide whether a non-opaque draw can safely append to its own batch without flushing
+		// first -- see the design note on SelectBatch below.
+		bool HasOtherPendingBatch(SpecializationBatch* Except) const
+		{
+			for (auto& B : PendingBatches)
+				if (&B != Except && B.DrawBuffer.TotalCommands > 0)
+					return true;
+			return false;
+		}
+
+		// Finds (or creates) the batch for @Specialization and makes it ActiveBatch. If every pool
+		// slot is already claimed by a different specialization, evicts whichever one has the
+		// fewest pending draws (cheapest to give up) via a narrow single-batch drain, rather than
+		// flushing every other batch's accumulated work too.
+		//
+		// Note this does NOT by itself guarantee draw-order safety for non-opaque draws: Flush()
+		// draws each pending batch in pool-slot order, not submission order. That's invisible for
+		// opaque/depth-tested geometry (whichever of two opaque draws is genuinely closer wins the
+		// depth test regardless of which one the GPU rasterizes first), but two real hazards exist
+		// for non-opaque (translucent) draws:
+		//   1. Two non-opaque batches for different specializations both pending at once could have
+		//      their relative blending order scrambled.
+		//   2. A non-opaque draw's own depth test needs every OPAQUE draw submitted before it to
+		//      already be depth-written -- translucent draws don't write depth, so opaque draws
+		//      submitted after it are unaffected regardless of when they actually run, but opaque
+		//      draws submitted before it are NOT safe to leave pending.
+		// Both hazards reduce to the same rule: a non-opaque draw must flush everything (via
+		// HasOtherPendingBatch) before it's safe to just append to its own batch. See
+		// DrawComplexSurface/PrepareGouraudCall for where this is applied.
+		SpecializationBatch* SelectBatch(CompiledShader* Specialization)
+		{
+			for (auto& B : PendingBatches)
+				if (B.Specialization == Specialization)
+					return ActiveBatch = &B;
+
+			for (auto& B : PendingBatches)
+				if (!B.Specialization)
+				{
+					B.Specialization = Specialization;
+					return ActiveBatch = &B;
+				}
+
+			SpecializationBatch* Victim = &PendingBatches[0];
+			for (auto& B : PendingBatches)
+				if (B.DrawBuffer.TotalCommands < Victim->DrawBuffer.TotalCommands)
+					Victim = &B;
+
+			FlushOneBatch(Victim);
+			Victim->Specialization = Specialization;
+			return ActiveBatch = Victim;
+		}
+
+		virtual bool HasPendingData() const
+		{
+			for (auto& B : PendingBatches)
+				if (B.DrawBuffer.TotalCommands > 0)
+					return true;
+			return false;
+		}
+
+		// Exact, rather than the conservative default: every pending draw samples precisely the
+		// layers its specialization was compiled for (OPT_RuntimeTextureLayers specializations still
+		// have the OPT_HasXXX bits set for every layer they might sample).
+		virtual DWORD GetPendingTextureUnits() const
+		{
+			DWORD Units = 0;
+			for (auto& B : PendingBatches)
+				if (B.DrawBuffer.TotalCommands > 0)
+					Units |= TextureUnitsForOptions(B.Specialization->Options.GetMask());
+			return Units;
+		}
+
+		static DWORD TextureUnitsForOptions(DWORD Options)
+		{
+			DWORD Units = 1u << DiffuseTextureIndex;
+			if (Options & ShaderCompilationOptions::OPT_HasLightMap)		Units |= 1u << LightMapIndex;
+			if (Options & ShaderCompilationOptions::OPT_HasFogMap)			Units |= 1u << FogMapIndex;
+			if (Options & ShaderCompilationOptions::OPT_HasDetailTexture)	Units |= 1u << DetailTextureIndex;
+			if (Options & ShaderCompilationOptions::OPT_HasMacroTexture)	Units |= 1u << MacroTextureIndex;
+			if (Options & ShaderCompilationOptions::OPT_HasBumpMap)			Units |= 1u << BumpMapIndex;
+			if (Options & ShaderCompilationOptions::OPT_HasEnvironmentMap)	Units |= 1u << EnvironmentMapIndex;
+			if (Options & ShaderCompilationOptions::OPT_HasHeightMap)		Units |= 1u << HeightMapIndex;
+			return Units;
+		}
+
+		// Deliberately does nothing. The base ActivateShader() (Wait/Bind/UseShader) exists so a
+		// freshly-switched-to program is ready to draw immediately -- but for us, "ready to draw"
+		// isn't decided at switch time at all: CurrentSpecialization is just a frozen renderer-
+		// config marker (see GetOrBuildSpecialization/RecompileShader), never the specialization
+		// we're actually about to use, so calling UseShader() here would always bind a program
+		// object that's about to be superseded. Flush() (above) binds VertBuffer/ParametersBuffer
+		// itself right before it needs them, and glUseProgram's each pending batch's own
+		// specialization individually -- so there's nothing useful left for this to do. This is
+		// what stops SetProgram switches and sibling flushes (FlushInactiveBatchedProgram) from
+		// emitting a glUseProgram/rebind that's immediately thrown away without a draw ever
+		// happening.
+		virtual void ActivateShader() 
+		{
+		}
+
+		// Shared indirect-draw command buffer for every pooled batch. Deliberately NOT one per
+		// SpecializationBatch (unlike the base ShaderProgramImpl::DrawBuffer, which is fine owning its
+		// own -- it's only ever Draw()n once per Flush()). Flush()'s loop can draw several batches per
+		// call, and giving each its own persistently-mapped buffer meant each one separately paid a
+		// glFenceSync/glClientWaitSync pair on every single Draw() -- confirmed via an NVIDIA Nsight
+		// capture showing that triplet after nearly every glMultiDrawArraysIndirect call, instead of
+		// once per Flush() like VertBuffer/ParametersBuffer. See DrawBatchIndirect() below for how a
+		// shared buffer stays safe despite batches never writing in submission order.
+		BufferObject<DrawArraysIndirectCommand> CommandBuffer;
+
+		// Base ShaderProgramImpl::MapBuffers()/UnmapBuffers() know nothing about PendingBatches, so we
+		// need our own override to map/unmap the shared indirect-draw command buffer too. Sized to
+		// ParametersBufferSize (already finalized by Base::MapBuffers()): one indirect command
+		// corresponds to exactly one draw call, exactly like one ParametersBuffer slot does, so reusing
+		// that number gives CommandBuffer the same safe epoch ParametersBuffer already has, with no
+		// extra overflow risk.
+		virtual void MapBuffers() 
+		{
+			Base::MapBuffers();
+			if (this->RenDev->UsingIndirectDraw && !CommandBuffer.Buffer)
+			{
+				CommandBuffer.GenerateIndirectBuffer(this->RenDev);
+				CommandBuffer.MapIndirectBuffer(this->RenDev->UsingPersistentBuffers, static_cast<GLuint>(this->ParametersBufferSize),
+												 DRAWCALL_BUFFER_USAGE_PATTERN, this->RenDev->UseBufferInvalidation);
+			}
+		}
+
+		virtual void UnmapBuffers() 
+		{
+			if (this->RenDev->UsingIndirectDraw)
+				CommandBuffer.DeleteBuffer();
+			Base::UnmapBuffers();
+		}
+
+		// No-op hooks for a derived class that needs to keep a second vertex-attribute buffer (with
+		// its own VAO) in lockstep with VertBuffer -- see DrawGouraudProgram's packed-normals setup.
+		// Called at the exact points where VertBuffer itself is bound/uploaded/rotated, so a derived
+		// override never has to duplicate this class's binding/rotation logic.
+		virtual void OnVertBufferBound() {}
+		virtual void OnVertBufferUploaded() {}
+		virtual void OnVertBufferRotated() {}
+
+		virtual void Flush(bool Rotate) 
+		{
+			const bool HavePendingData = HasPendingData();
+
+			if (!HavePendingData && !Rotate)
+				return;
+
+			// stijn: since we always replace the entire buffer (with glBufferData), it is better to just rotate after every flush on these platforms
+#if MACOSX || __LINUX_ARM__ || __LINUX_ARM64__
+			Rotate = true;
+#endif
+			const bool ReplaceWhole = this->RenDev->ReplaceWholeBuffers();
+			if (ReplaceWhole)
+				Rotate = true;
+
+			if (Rotate)
+			{
+				// Back up the parameters of the last draw call so we can write them into the first
+				// slot of the parameters buffer after rotating
+				auto In = this->ParametersBuffer.GetElementPtr(static_cast<GLuint>((this->ParametersBuffer.Size() > 0) ? (this->ParametersBuffer.Size() - 1) : 0));
+				memcpy(&this->DrawCallParams, In, sizeof(DrawCallParamsType));
+			}
+
+			// Bind our own buffers unconditionally: ActivateShader() is a no-op for us (see below),
+			// and a sibling program's own Flush() may have rebound its VAO/UBO/SSBO in between our
+			// last write and this call, so we can't assume ours are still current. VertBuffer.Bind()
+			// selects our VAO, which we need for drawing. The parameters buffer is read through its
+			// own indexed binding point, so the generic bind only matters for non-DSA uploads.
+			this->VertBuffer.Bind();
+			if (!this->ParametersBuffer.UsesDSA())
+				this->ParametersBuffer.Bind();
+
+			const bool UseIndirect = this->RenDev->UsingIndirectDraw;
+
+			if (HavePendingData)
+			{
+				// MUST run before OnVertBufferBound(): for DrawGouraudProgram, that hook may call
+				// NormalsBuffer.Bind(), which -- via the shared ArrayPoint binding-point protocol --
+				// steals GL_ARRAY_BUFFER away from VertBuffer to select VAO B. BufferData()'s
+				// non-persistent-buffer glBufferSubData/glBufferData calls trust whatever is
+				// currently bound with no bBound check of their own, so uploading VertBuffer's own
+				// data has to happen while VertBuffer itself is still the bound GL_ARRAY_BUFFER.
+				this->VertBuffer.BufferData(ReplaceWhole);
+				this->ParametersBuffer.BufferData(ReplaceWhole);
+			}
+
+			// Now safe to let a derived class switch to a sibling buffer/VAO (e.g. DrawGouraudProgram
+			// selecting VAO B for real per-vertex normals) -- our own uploads above are already done.
+			OnVertBufferBound();
+			if (UseIndirect)
+				CommandBuffer.Bind();
+
+			if (HavePendingData)
+			{
+				OnVertBufferUploaded();
+
+				// Issue one draw call per pending specialization batch. Nothing needs the GL
+				// program restored to CurrentSpecialization afterward -- ActivateShader() is a
+				// no-op for us, and GetOrBuildSpecialization/SelectBatch don't depend on any
+				// particular program being current either -- so we just leave whatever the last
+				// batch drawn with is bound.
+				for (auto& B : PendingBatches)
+				{
+					if (B.DrawBuffer.TotalCommands == 0)
+						continue;
+
+					this->RenDev->UseProgram(B.Specialization->ShaderProgramObject);
+					if (UseIndirect)
+						DrawBatchIndirect(B);
+					else
+						B.DrawBuffer.Draw(this->DrawMode, this->RenDev);
+				}
+			}
+
+			if (Rotate)
+			{
+				// Re-bind: OnVertBufferBound() above may have switched GL_ARRAY_BUFFER away from
+				// VertBuffer (e.g. to NormalsBuffer) to select the drawing VAO -- Rotate()'s
+				// non-persistent-buffer glBufferData orphan call needs VertBuffer/ParametersBuffer
+				// actually bound again first, for the same reason the upload above does. The DSA
+				// orphan doesn't care what's bound.
+				if (!this->VertBuffer.UsesDSA())
+				{
+					this->VertBuffer.Bind();
+					this->ParametersBuffer.Bind();
+				}
+
+				// One shared fence pair for every buffer that rotates here -- they only ever
+				// rotate together within a single Flush(true) call (VertBuffer/ParametersBuffer
+				// always, CommandBuffer when UsingIndirectDraw, NormalsBuffer via the
+				// OnVertBufferRotated() hook when DrawGouraudProgram needs it) -- so one fence
+				// (which marks a point in the command stream, not a specific buffer) covers all
+				// of them instead of each maintaining its own Sync[]/Lock()/Wait() cycle.
+				this->LockRotation(this->ParametersBuffer.GetIndex());
+
+				this->ParametersBuffer.Rotate();
+				this->VertBuffer.Rotate();
+				OnVertBufferRotated();
+				if (UseIndirect)
+					CommandBuffer.Rotate();
+
+				// MUST happen before any write into the freshly-rotated sub-buffers below.
+				this->WaitRotation(this->VertBuffer.GetIndex());
+
+				// Make sure the new parameters buffer starts with the drawcall parameters of the
+				// call latest drawcall
+				auto Out = this->ParametersBuffer.GetCurrentElementPtr();
+				memcpy(Out, &this->DrawCallParams, sizeof(DrawCallParamsType));
+			}
+
+			// Every batch's data has either just been drawn or belonged to an empty slot -- free
+			// them all so the pool is ready for whatever specializations come next.
+			for (auto& B : PendingBatches)
+			{
+				B.DrawBuffer.Reset();
+				B.Specialization = nullptr;
+			}
+			ActiveBatch = nullptr;
+		}
+
+	private:
+		// Writes @B's already-accumulated {First,Count} pairs into the shared CommandBuffer at its
+		// current (contiguous) cursor position and issues one glMultiDrawArraysIndirect referencing
+		// that range. Deferring the write to here (instead of writing incrementally at
+		// StartDrawCall/EndDrawCall time, like the base ShaderProgramImpl::DrawBuffer does) is what
+		// lets every batch drawn in one Flush()/FlushOneBatch() share ONE persistent buffer instead of
+		// each owning its own -- nothing else writes to CommandBuffer between the moment we record
+		// @Start and the moment we finish this batch's commands, so this range stays contiguous even
+		// though different batches' StartDrawCall/EndDrawCall writes (into FirstArray/CountArray) are
+		// themselves interleaved with each other over the course of accumulating this Flush.
+		void DrawBatchIndirect(SpecializationBatch& B)
+		{
+			const GLuint Start = CommandBuffer.CurrentAbsolutePosition();
+			for (INT i = 0; i < B.DrawBuffer.TotalCommands; ++i)
+			{
+				auto* Cmd = CommandBuffer.GetCurrentElementPtr();
+				Cmd->First = B.DrawBuffer.FirstArray(i);
+				Cmd->Count = B.DrawBuffer.CountArray(i);
+				Cmd->InstanceCount = 1;
+				Cmd->BaseInstance = 0;
+				CommandBuffer.Advance(1);
+			}
+			// Non-persistent path: the commands we just wrote only exist in our CPU-side copy until
+			// this uploads them, and the draw below reads the GL buffer as of the moment it's issued --
+			// so this has to happen first, per batch (no-op with persistent buffers). CommandBuffer is
+			// already bound by our caller, which the non-DSA glBufferSubData relies on.
+			CommandBuffer.BufferData(false);
+			glMultiDrawArraysIndirect(this->DrawMode, (const void*)(uintptr_t)(GLuint)(Start * sizeof(DrawArraysIndirectCommand)),
+									   B.DrawBuffer.TotalCommands, sizeof(DrawArraysIndirectCommand));
+		}
+
+		// Drains one specific batch's own pending draws (its {First,Count} list only) without
+		// touching the shared VertBuffer/ParametersBuffer's rotation -- used when the pool is full
+		// and we need to free up exactly one slot, not when the shared buffers themselves are out
+		// of room (that's handled by the normal Flush(true) path). Mirrors that: never calls
+		// CommandBuffer.Lock()/Rotate() either, exactly like it never rotates VertBuffer/
+		// ParametersBuffer -- Advance() always lands on a fresh slot in the current sub-buffer
+		// regardless of whether it's reached via this path or the main Flush() loop, so only a real
+		// Flush(true) needs to actually rotate anything.
+		void FlushOneBatch(SpecializationBatch* Batch)
+		{
+			if (Batch->DrawBuffer.TotalCommands == 0)
+			{
+				Batch->Specialization = nullptr;
+				return;
+			}
+
+			// Bind our own buffers unconditionally -- see the equivalent comment in Flush(). Upload
+			// BEFORE OnVertBufferBound() -- see the equivalent comment in Flush() for why (that hook
+			// may steal GL_ARRAY_BUFFER away from VertBuffer via NormalsBuffer.Bind(), and
+			// BufferData()'s non-persistent-buffer path trusts whatever is currently bound).
+			this->VertBuffer.Bind();
+			if (!this->ParametersBuffer.UsesDSA())
+				this->ParametersBuffer.Bind();
+			this->VertBuffer.BufferData(this->RenDev->ReplaceWholeBuffers());
+			this->ParametersBuffer.BufferData(this->RenDev->ReplaceWholeBuffers());
+			OnVertBufferBound();
+			OnVertBufferUploaded();
+
+			this->RenDev->UseProgram(Batch->Specialization->ShaderProgramObject);
+			if (this->RenDev->UsingIndirectDraw)
+			{
+				CommandBuffer.Bind();
+				DrawBatchIndirect(*Batch);
+			}
+			else
+			{
+				Batch->DrawBuffer.Draw(this->DrawMode, this->RenDev);
+			}
+
+			Batch->DrawBuffer.Reset();
+			Batch->Specialization = nullptr;
+		}
 	};
 
 	ShaderProgram* Shaders[Max_Prog]{};
 	void ResetShaders();
 	void RecompileShaders();
 	void InitShaders();
+
+	// Saves all shaders we've compiled to a cache file so we can load them quickly next time
+	UBOOL SaveShaderCache();
+
+	// Loads all shaders from the cache file
+	UBOOL LoadShaderCache();
 	INT PrevProgram;
 	INT ActiveProgram;
 
@@ -1688,9 +2522,10 @@ class UXOpenGLRenderDevice : public URenderDevice
 		glm::float32 Gamma;
 		glm::float32 LightMapIntensity;		// DrawComplex/OneXBlending
 		glm::float32 LightColorIntensity;	// DrawGouraud/ActorXBlending
-		// std140 rounds the block size up to a multiple of 16 (8 mat4 + 3 floats = 524 -> 528). The pad makes
-		// the bound buffer as large as the GLSL block, which strict drivers (AMD/Mesa, ANGLE) require.
-		glm::float32 std140Pad;
+		// -1.f when presenting through the DXGI interop swapchain (ReduceMouseLag), 1.f otherwise. It also rounds
+		// the struct up to a multiple of 16, as std140 does with the block (8 mat4 + 4 floats = 528): strict drivers
+		// (AMD/Mesa, ANGLE) require the bound buffer to be as large as the GLSL block.
+		glm::float32 YScale;
 
 	};
 	BufferObject<FrameState> FrameStateBuffer;
@@ -1789,29 +2624,51 @@ class UXOpenGLRenderDevice : public URenderDevice
 	{
 		glm::vec4 DiffuseInfo;			// UMult, VMult, Diffuse, Alpha
 		glm::vec4 DetailMacroInfo;		// Detail UMult, Detail VMult, Macro UMult, Macro VMult
-		glm::vec4 MiscInfo;				// BumpMap Specular, Gamma
 		glm::vec4 DrawColor;
-		glm::uint64 TexHandles[8];		// mirrored as 4 uvec4s
+		// Only indices 0 (Diffuse), 3 (Detail), 4 (Macro) are ever read on the GPU side for this
+		// shader -- LightMap/FogMap/EnvironmentMap/HeightMap are structurally unused by Gouraud
+		// meshes (they use per-vertex LightColor/FogColor instead), and BumpMapIndex(5)'s handle is
+		// written (for the sibling game) but never read here. 6 slots (3 uvec4s) covers indices 0-5.
+		glm::uint64 TexHandles[6];		// mirrored as 3 uvec4s
 		glm::uint32 DrawFlags;
 		glm::uint32 Dummy0;
 		glm::uint32 Dummy1;
 		glm::uint32 Dummy2;
 	};
 	static const ShaderProgram::DrawCallParameterInfo DrawGouraudParametersInfo[];
-	static_assert(sizeof(DrawGouraudParameters) == 144, "Invalid complex drawcall parameters size");
+	static_assert(sizeof(DrawGouraudParameters) == 112, "Invalid complex drawcall parameters size");
 
 	struct DrawGouraudVertex
 	{
 		glm::vec3 Coords;
 		glm::uint DrawID;
-		glm::vec4 Normals;
 		glm::vec2 TexCoords;
 		glm::vec4 LightColor;
 		glm::vec4 FogColor;
 	};
-	static_assert(sizeof(DrawGouraudVertex) == 72, "Invalid gouraud buffered vertex size");
+	static_assert(sizeof(DrawGouraudVertex) == 56, "Invalid gouraud buffered vertex size");
+
+	// A per-vertex normal, packed into GL_INT_2_10_10_10_REV (10/10/10/2 bits XYZW) instead of a
+	// 16-byte vec4. Kept in its own VBO (DrawGouraudProgram::NormalsBuffer), separate from
+	// DrawGouraudVertex, so draws that don't need real per-vertex normals (the common case -- no
+	// bump maps active, not in the RendMap==REN_Normals editor debug view) never touch this data at
+	// all. See DrawGouraudProgram::bNeedNormalsThisPass and CreateInputLayout.
+	struct DrawGouraudNormal
+	{
+		glm::int32 PackedNormal;
+	};
+	static_assert(sizeof(DrawGouraudNormal) == 4, "Invalid gouraud packed-normal size");
 
 	// ============================== DRAWCOMPLEX ==============================
+	// EnviroMapUV/HeightMapInfo and their TexHandles slots are only ever written/read under
+	// #if ENGINE_VERSION==227 (see DrawComplex.cpp/DrawComplex_GLSL.cpp) -- live for the sibling
+	// game that shares this codebase at that engine version, dead in this build. BumpMapInfo is
+	// different: its C++ writer is NOT version-gated (DrawComplex.cpp's SetTextureHelper call for
+	// BumpMapIndex runs whenever a texture has a real bump map, in every engine version), but its
+	// GLSL reader is only live under #if UNREAL_OLDUNREAL (ShaderProgram.cpp's
+	// SetOptionsForRendererConfig), so it's gated on that macro instead. Version-gating instead of
+	// deleting keeps this struct byte-identical to before for the sibling (304 bytes either way)
+	// while shrinking it for this build (240 bytes).
 	struct DrawComplexParameters
 	{
 		glm::vec4 DiffuseUV;
@@ -1819,31 +2676,44 @@ class UXOpenGLRenderDevice : public URenderDevice
 		glm::vec4 FogMapUV;
 		glm::vec4 DetailUV;
 		glm::vec4 MacroUV;
+#if ENGINE_VERSION==227
 		glm::vec4 EnviroMapUV;
+#endif
 		glm::vec4 DiffuseInfo;
 		glm::vec4 MacroInfo;
+#if UNREAL_OLDUNREAL
 		glm::vec4 BumpMapInfo;
+#endif
+#if ENGINE_VERSION==227
 		glm::vec4 HeightMapInfo;
+#endif
 		glm::vec4 XAxis;
 		glm::vec4 YAxis;
 		glm::vec4 ZAxis;
 		glm::vec4 DrawColor;
-		glm::uint64 TexHandles[8]; // mirrored as 4 uvec2s
+#if ENGINE_VERSION==227
+		glm::uint64 TexHandles[8]; // needs indices 0-7 (Environment/Height live for the sibling), mirrored as 4 uvec4s
+#else
+		glm::uint64 TexHandles[6]; // needs indices 0-5 (Diffuse..Macro + Bump handle), mirrored as 3 uvec4s
+#endif
 		glm::uint32 DrawFlags;
 		glm::uint32 LightMapSize;  // the lightmap texture's size, U | V << 16
 		glm::uint32 LightMapClamp; // its written texels (UClamp, VClamp), U | V << 16
 		glm::uint32 Dummy2;
 	};
 	static const ShaderProgram::DrawCallParameterInfo DrawComplexParametersInfo[];
+#if ENGINE_VERSION==227
 	static_assert(sizeof(DrawComplexParameters) == 304, "Invalid complex drawcall parameters size");
+#else
+	static_assert(sizeof(DrawComplexParameters) == 240, "Invalid complex drawcall parameters size");
+#endif
 
 	struct DrawComplexVertex
 	{
 		glm::vec3 Coords;
 		glm::uint DrawID;
-		glm::vec4 Normal;
 	};
-	static_assert(sizeof(DrawComplexVertex) == 32, "Invalid complex buffered vertex size");
+	static_assert(sizeof(DrawComplexVertex) == 16, "Invalid complex buffered vertex size");
 
 	// ============================== NOPROGRAM ==============================
 	struct NoParameters
@@ -1925,11 +2795,13 @@ class UXOpenGLRenderDevice : public URenderDevice
 	//
 	// DrawGouraud Shader
 	//
-	class DrawGouraudProgram : public ShaderProgramImpl<DrawGouraudVertex, DrawGouraudParameters>
+	class DrawGouraudProgram : public MultiSpecializationShaderProgramImpl<DrawGouraudVertex, DrawGouraudParameters>
 	{
 	public:
 		DrawGouraudProgram(const TCHAR* Name, UXOpenGLRenderDevice* RenDev);
 		void CreateInputLayout();
+		void MapBuffers();
+		void UnmapBuffers();
 
 		static void BuildVertexShader(GLuint ShaderType, UXOpenGLRenderDevice* GL, FShaderWriterX& Out);
 		static void BuildGeometryShader(GLuint ShaderType, UXOpenGLRenderDevice* GL, FShaderWriterX& Out);
@@ -1939,12 +2811,24 @@ class UXOpenGLRenderDevice : public URenderDevice
 		FTEXTURE_PTR DetailTextureInfo{};
 		FTEXTURE_PTR MacroTextureInfo{};
 		FTEXTURE_PTR BumpMapInfo{};
+
+		// Packed per-vertex normals, kept in their own VBO/VAO so the common case (no bump maps,
+		// not in the RendMap==REN_Normals editor debug view) never has to touch this data. See
+		// CreateInputLayout for how the two VAOs are built, and XOpenGL.cpp's Lock() for where
+		// bNeedNormalsThisPass gets decided (once per pass, matching how RendMap itself behaves).
+		BufferObject<DrawGouraudNormal> NormalsBuffer;
+		bool bNeedNormalsThisPass{};
+
+	protected:
+		void OnVertBufferBound();
+		void OnVertBufferUploaded();
+		void OnVertBufferRotated();
 	};
 
 	//
 	// DrawComplex Shader
 	//
-	class DrawComplexProgram : public ShaderProgramImpl<DrawComplexVertex, DrawComplexParameters>
+	class DrawComplexProgram : public MultiSpecializationShaderProgramImpl<DrawComplexVertex, DrawComplexParameters>
 	{
 	public:
 		DrawComplexProgram(const TCHAR* Name, UXOpenGLRenderDevice* RenDev);
@@ -2090,6 +2974,14 @@ class UXOpenGLRenderDevice : public URenderDevice
 	void  UnsetRes();
 	void  SwapControl();
 
+#if XOPENGL_DXGI
+	// DXGI low-latency swapchain (ReduceMouseLag).
+	bool CreateDXGIFramebuffer(INT Width, INT Height, HANDLE hDev, struct ID3D11Device* pDevice, struct IDXGISwapChain* pSwapChain);
+	void InitDXGISwapchain(INT Width, INT Height);
+	void DestroyDXGISwapchain();
+	void ResizeDXGISwapchain(INT Width, INT Height);
+#endif
+
 	void  UpdateRenderFBO(INT Width, INT Height);
 	void  DestroyRenderFBO();
 
@@ -2120,6 +3012,22 @@ class UXOpenGLRenderDevice : public URenderDevice
 	void  SetProjection(FSceneNode* Frame, UBOOL bNearZ);
 	void  SetPermanentState();
 	void  SetProgram(INT CurrentProgram);
+
+	// Complex_Prog and Gouraud_Prog independently batch opaque BSP surfaces and mesh triangles
+	// into their own ring buffers and don't force a flush on every switch between them (see
+	// SetProgram) -- draw order between two depth-tested opaque batches doesn't affect the final
+	// image. Because of that, either one may be holding undrained data while the other is
+	// active, so anything that mutates state undrained draws could depend on (shared UBOs,
+	// texture bindings, blend state) -- or that needs to pin draw order against non-opaque draws
+	// -- must drain the relevant program(s) first using these helpers instead of assuming
+	// Shaders[ActiveProgram] is the only one that could have pending data.
+	void  FlushInactiveBatchedProgram(INT ProgramIndex);
+	void  FlushBatchedPrograms();
+
+	// Like FlushBatchedPrograms, but only drains Complex_Prog/Gouraud_Prog if their pending draws
+	// actually sample texture unit @Multi. Use this before rebinding a texture unit. Changing a
+	// texture's contents can affect draws regardless of unit, so that still needs FlushBatchedPrograms.
+	void  FlushProgramsUsingTextureUnit(INT Multi);
 #if UNREAL_OLDUNREAL
 	void  SetDistanceFog(FFogSurf& Surf);
 #endif
@@ -2130,7 +3038,6 @@ class UXOpenGLRenderDevice : public URenderDevice
 	// Textures/Sampler Management
 	//
 	static BOOL WillBlendStateChange(DWORD OldPolyFlags, DWORD NewPolyFlags);
-	BOOL  WillTextureStateChange(INT Multi, FTextureInfo& Info, DWORD PolyFlags);
 	FCachedTexture* GetCachedTextureInfo(INT Multi, FTextureInfo& Info, DWORD PolyFlags, BOOL& IsResidentBindlessTexture, BOOL& IsBoundToTMU, BOOL& IsTextureDataStale, BOOL ShouldResetStaleState);
 	void  SetTexture(INT Multi, FTextureInfo& Info, DWORD PolyFlags, FLOAT PanBias);
 	void  SetNoTexture(INT Multi);
@@ -2138,6 +3045,7 @@ class UXOpenGLRenderDevice : public URenderDevice
 	void  SetBlend(DWORD PolyFlags);
 	DWORD SetDepth(DWORD LineFlags);
 	void  SetSampler(GLuint Sampler, FTextureInfo& Info, UBOOL SkipMipmaps, UBOOL IsLightOrFogMap, UBOOL NoSmooth);
+	void  SetTextureHandleResidency(GLuint64 Handle, BOOL& IsResident, BOOL MakeResident); // IsResident is the cached texture's flag for Handle
 	BOOL  UploadTexture(FTextureInfo& Info, FCachedTexture* Bind, DWORD PolyFlags, BOOL IsFirstUpload, BOOL IsBindlessTexture, BOOL PartialUpload=FALSE, INT U=0, INT V=0, INT UL=0, INT VL=0, BYTE* TextureData=nullptr);
 	void  GenerateTextureAndSampler(FCachedTexture* Bind);
 	void  BindTextureAndSampler(INT Multi, FCachedTexture* Bind, UBOOL NoSmooth = FALSE);
@@ -2156,6 +3064,7 @@ class UXOpenGLRenderDevice : public URenderDevice
 	void  LockHit(BYTE* InHitData, INT* InHitSize);
 	void  UnlockHit(UBOOL Blit);
 	void  SetSceneNodeHit(FSceneNode* Frame);
+	void  UpdateHitColor();
 	bool  HitTesting() { return HitData != NULL; }
 
 	//

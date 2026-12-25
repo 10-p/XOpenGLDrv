@@ -39,6 +39,16 @@
 
 #ifndef _WIN32
 #include <sys/time.h>
+#else
+# if XOPENGL_DXGI
+#  include <d3d11.h>
+#  include <dxgi.h>
+#  include <dxgi1_5.h>
+#  ifndef DXGI_SWAP_EFFECT_FLIP_DISCARD
+#   define DXGI_SWAP_EFFECT_FLIP_DISCARD ((DXGI_SWAP_EFFECT)4)
+#  endif
+# endif
+#define XOPENGL_DXGI_FORMAT DXGI_FORMAT_R8G8B8A8_UNORM
 #endif
 
 #if SDLBUILD
@@ -82,6 +92,15 @@ namespace
 			(EMSCRIPTEN_WEBGL_CONTEXT_HANDLE)(intptr_t)Context) == EMSCRIPTEN_RESULT_SUCCESS;
 #else
 		return XOpenGLSDLCallSucceeded(SDL_GL_MakeCurrent(Window, Context));
+#endif
+	}
+
+	inline SDL_GLContext XOpenGLGetCurrentContext()
+	{
+#if defined(__EMSCRIPTEN__) && defined(__EMSCRIPTEN_PTHREADS__)
+		return (SDL_GLContext)(intptr_t)emscripten_webgl_get_current_context();
+#else
+		return SDL_GL_GetCurrentContext();
 #endif
 	}
 
@@ -170,9 +189,6 @@ void UXOpenGLRenderDevice::StaticConstructor()
 	new(GetClass(), TEXT("RefreshRate"), RF_Public)UIntProperty(CPP_PROPERTY(RefreshRate), TEXT("Options"), CPF_Config);
 	new(GetClass(), TEXT("NumAASamples"), RF_Public)UIntProperty(CPP_PROPERTY(NumAASamples), TEXT("Options"), CPF_Config);
 	new(GetClass(), TEXT("DetailMax"), RF_Public)UIntProperty(CPP_PROPERTY(DetailMax), TEXT("Options"), CPF_Config);
-#if UTGLRFRAMELIMIT // now in Engine (for 227 as well).
-	new(GetClass(), TEXT("FrameRateLimit"), RF_Public)UIntProperty(CPP_PROPERTY(FrameRateLimit), TEXT("Options"), CPF_Config);
-#endif
 	new(GetClass(), TEXT("GammaOffsetScreenshots"), RF_Public)UFloatProperty(CPP_PROPERTY(GammaOffsetScreenshots), TEXT("Options"), CPF_Config);
 	new(GetClass(), TEXT("LODBias"), RF_Public)UFloatProperty(CPP_PROPERTY(LODBias), TEXT("Options"), CPF_Config);
 	new(GetClass(), TEXT("MaxAnisotropy"), RF_Public)UFloatProperty(CPP_PROPERTY(MaxAnisotropy), TEXT("Options"), CPF_Config);
@@ -212,7 +228,11 @@ void UXOpenGLRenderDevice::StaticConstructor()
 	new(GetClass(), TEXT("UsePersistentBuffers"), RF_Public)UBoolProperty(CPP_PROPERTY(UsePersistentBuffers), TEXT("Options"), CPF_Config);
 	new(GetClass(), TEXT("UseBindlessTextures"), RF_Public)UBoolProperty(CPP_PROPERTY(UseBindlessTextures), TEXT("Options"), CPF_Config);
 	new(GetClass(), TEXT("UseShaderDrawParameters"), RF_Public)UBoolProperty(CPP_PROPERTY(UseShaderDrawParameters), TEXT("Options"), CPF_Config);
-	
+	new(GetClass(), TEXT("UseIndirectDraw"), RF_Public)UBoolProperty(CPP_PROPERTY(UseIndirectDraw), TEXT("Options"), CPF_Config);
+#if XOPENGL_DXGI
+	new(GetClass(), TEXT("ReduceMouseLag"), RF_Public)UBoolProperty(CPP_PROPERTY(ReduceMouseLag), TEXT("Options"), CPF_Config);
+#endif
+
 	// Debug Options
 	new(GetClass(), TEXT("DebugLevel"), RF_Public)UIntProperty(CPP_PROPERTY(DebugLevel), TEXT("DebugOptions"), CPF_Config);
 	new(GetClass(), TEXT("UseOpenGLDebug"), RF_Public)UBoolProperty(CPP_PROPERTY(UseOpenGLDebug), TEXT("DebugOptions"), CPF_Config);	
@@ -229,6 +249,7 @@ void UXOpenGLRenderDevice::StaticConstructor()
 	new(GetClass(), TEXT("NoDrawTile"), RF_Public)UBoolProperty(CPP_PROPERTY(NoDrawTile), TEXT("Options"), CPF_Config);
 	new(GetClass(), TEXT("NoDrawSimple"), RF_Public)UBoolProperty(CPP_PROPERTY(NoDrawSimple), TEXT("Options"), CPF_Config);
 #endif
+	new(GetClass(), TEXT("UseShaderCache"), RF_Public)UBoolProperty(CPP_PROPERTY(UseShaderCache), TEXT("Options"), CPF_Config);
 	new(GetClass(), TEXT("UseBufferInvalidation"), RF_Public)UBoolProperty(CPP_PROPERTY(UseBufferInvalidation), TEXT("Options"), CPF_Config);
 
 #if UNREAL_TOURNAMENT_OLDUNREAL && !defined(__LINUX_ARM__)
@@ -239,9 +260,6 @@ void UXOpenGLRenderDevice::StaticConstructor()
 
 	// Defaults.
 	RefreshRate = 0;
-#if UTGLRFRAMELIMIT
-	FrameRateLimit = 60;
-#endif
 	NumAASamples = 4;
 	GammaOffsetScreenshots = 0.7f;
 	LODBias = 0.f;
@@ -267,6 +285,10 @@ void UXOpenGLRenderDevice::StaticConstructor()
 	NoAATiles = 1;
 	UseMeshBuffering = 0; //Buffer (Static)Meshes for drawing.
 	UseBindlessTextures = 1;
+	UseShaderCache = 1;
+#if XOPENGL_DXGI
+	ReduceMouseLag = 0;
+#endif
 #if UNREAL_OLDUNREAL || UNREAL_TOURNAMENT_OLDUNREAL
 	//UseShaderDrawParameters = 1; // setting this to true slightly improves performance on nvidia cards // stijn: disabled by default because many AMD drivers choke on it
 #endif
@@ -303,7 +325,7 @@ void UXOpenGLRenderDevice::StaticConstructor()
 #endif
 	
 	// Without OldUnreal the class default stays 0; on the web Init uses 2 when the ini leaves it unset or 0.
-#if UNREAL_TOURNAMENT_OLDUNREAL
+#if UNREAL_TOURNAMENT_OLDUNREAL || UNREAL_OLDUNREAL
 	DetailMax = 2;
 #endif
 
@@ -452,6 +474,11 @@ UBOOL UXOpenGLRenderDevice::Init(UViewport* InViewport, INT NewX, INT NewY, INT 
 	ActiveProgram = No_Prog;
 	SupportsAMDMemoryInfo = false;
 	SupportsNVIDIAMemoryInfo = false;
+	IsAMD = false;
+	NumResidentTexHandles = 0;
+	appMemzero(CachedTexturesByKind, sizeof(CachedTexturesByKind));
+	CachedAtlasTextures = 0;
+	TextureCacheFrame = 0;
 	SupportsSwapControl = false;
 	SupportsSwapControlTear = false;
 	SupportsClipDistance = true;
@@ -549,10 +576,19 @@ UBOOL UXOpenGLRenderDevice::Init(UViewport* InViewport, INT NewX, INT NewY, INT 
 
 	EnvironmentMaps = 0; //not yet implemented.
 
+#if !SDLBUILD
+	// SharedBindMap assumes GL texture IDs are valid across every viewport's context --
+	// true here because CreateOpenGLContext() actually calls wglShareLists() below.
 	if (ShareLists && !SharedBindMap)
 		SharedBindMap = new TOpenGLMap<QWORD, UXOpenGLRenderDevice::FCachedTexture>;
 
 	BindMap = ShareLists ? SharedBindMap : &LocalBindMap;
+#else
+	// stijn: context sharing is not implemented for SDL builds right
+	// now, so we need to make sure we don't use another viewport's texture
+	// handles accidentally.
+	BindMap = &LocalBindMap;
+#endif
 
 	// Initialize process-wide GL state
 #if !SDLBUILD
@@ -619,6 +655,14 @@ UBOOL UXOpenGLRenderDevice::Init(UViewport* InViewport, INT NewX, INT NewY, INT 
 	UsingPersistentBuffers = UsePersistentBuffers ? true : false;
 	UsingShaderDrawParameters = UseShaderDrawParameters ? true : false;
 
+	// glMultiDrawArraysIndirect/GL_DRAW_INDIRECT_BUFFER: glMultiDrawArraysIndirect != nullptr is the
+	// real, load-bearing check here (this glad build only loads it behind a genuine core GL 4.3
+	// context -- there's no extension-string fallback path). !IsES() is redundant but
+	// cheap belt-and-suspenders (gladLoadGLES2Loader never touches this pointer at all) and also
+	// transparently covers the MACOSX path, which hardcodes context version 4.1 and skips the
+	// IsSupportedGLVersion probes above entirely.
+	UsingIndirectDraw = UseIndirectDraw && !IsES() && glMultiDrawArraysIndirect != nullptr;
+
 	if (IsES())
     {
 		if (SimulateMultiPass)
@@ -633,7 +677,15 @@ UBOOL UXOpenGLRenderDevice::Init(UViewport* InViewport, INT NewX, INT NewY, INT 
 	UsingBindlessTextures = false;
 	UsingPersistentBuffers = false;
 	UsingShaderDrawParameters = false;
+	UsingIndirectDraw = false;
 #endif
+
+	// Core 4.5 contexts give us glNamedBuffer(Sub)Data. Many drivers hand out their highest core
+	// version even if we only asked for 3.3, so this often works with UsePersistentBuffers=False too.
+	UsingDSABufferUploads = !IsES() && glNamedBufferData != nullptr && glNamedBufferSubData != nullptr;
+	if (LogDeviceInfo())
+		debugf(NAME_DevGraphics, TEXT("XOpenGL: DSA buffer uploads %s."), UsingDSABufferUploads ? TEXT("enabled") : TEXT("disabled"));
+	CurrentProgramObject = 0;
 
 	if (OpenGLVersion == GL_Core
 #if MACOSX
@@ -695,11 +747,7 @@ void UXOpenGLRenderDevice::PostEditChange()
 	debugf(NAME_DevGraphics, TEXT("XOpenGL: PostEditChange"));
 
 	MakeCurrent();
-
-	// stijn: We shouldn't re-check extensions here unless we recreate the entire renderer!!
-	//CheckExtensions();
 	RecompileShaders();
-
 	Flush(UsePrecache);
 	unguard;
 }
@@ -798,6 +846,19 @@ void UXOpenGLRenderDevice::SelectGLVersion()
 #else
 		SelectedMajorVersion = 3;
 		SelectedMinorVersion = 3;
+		if (UseShaderCache)
+		{
+			if (!IsSupportedGLVersion(4, 1))
+			{
+				debugf(TEXT("XOpenGL: UseShaderCache is enabled, but this device does not support OpenGL 4.1. We will disable this option"));
+				UseShaderCache = false;
+			}
+			else
+			{
+				SelectedMajorVersion = Max<INT>(4, SelectedMajorVersion);
+				SelectedMinorVersion = Max<INT>(1, SelectedMinorVersion);
+			}
+		}
 		if (UseShaderDrawParameters)
 		{
 			if (!IsSupportedGLVersion(4, 6))
@@ -837,6 +898,24 @@ void UXOpenGLRenderDevice::SelectGLVersion()
 				SelectedMinorVersion = Max<INT>(3, SelectedMinorVersion);
 			}
         }
+		if (UseIndirectDraw && !UsePersistentBuffers)
+		{
+			debugf(TEXT("XOpenGL: UseIndirectDraw requires UsePersistentBuffers. Disabling UseIndirectDraw."));
+			UseIndirectDraw = false;
+		}
+		if (UseIndirectDraw)
+		{
+			if (!IsSupportedGLVersion(4, 3))
+			{
+				debugf(TEXT("XOpenGL: UseIndirectDraw is enabled, but this device does not support OpenGL 4.3. We will disable this option"));
+				UseIndirectDraw = false;
+			}
+			else
+			{
+				SelectedMajorVersion = Max<INT>(4, SelectedMajorVersion);
+				SelectedMinorVersion = Max<INT>(3, SelectedMinorVersion);
+			}
+		}
 #endif
     }
 
@@ -883,13 +962,7 @@ UBOOL UXOpenGLRenderDevice::CreateOpenGLContext(void* Window, INT NewColorBytes,
 #if XOGL_UE1_V4XX
 	// Use the context NSDLViewport created and made current before Init (on the web, the WebGL 2
 	// context); the viewport owns the window, the buffer swap and the context's deletion.
-#if defined(__EMSCRIPTEN__) && defined(__EMSCRIPTEN_PTHREADS__)
-	// Created with emscripten_webgl_create_context on the worker, so SDL_GL_GetCurrentContext() would
-	// return NULL.
-	glContext = (SDL_GLContext)(intptr_t)emscripten_webgl_get_current_context();
-#else
-	glContext = SDL_GL_GetCurrentContext();
-#endif
+	glContext = XOpenGLGetCurrentContext();
 #else
 	glContext = SDL_GL_CreateContext((SDL_Window*)Window);
 #endif
@@ -932,14 +1005,14 @@ UBOOL UXOpenGLRenderDevice::CreateOpenGLContext(void* Window, INT NewColorBytes,
 		UseOpenGLDebug = 0;
 	}
 	if (UseOpenGLDebug)
-		ContextFlags = WGL_CONTEXT_CORE_PROFILE_BIT_ARB | WGL_CONTEXT_DEBUG_BIT_ARB;
-	else ContextFlags = WGL_CONTEXT_CORE_PROFILE_BIT_ARB;
+		ContextFlags = WGL_CONTEXT_DEBUG_BIT_ARB;
 
 	INT iContextAttribs[] =
 		{
 			WGL_CONTEXT_MAJOR_VERSION_ARB, SelectedMajorVersion,
 			WGL_CONTEXT_MINOR_VERSION_ARB, SelectedMinorVersion,
 			WGL_CONTEXT_FLAGS_ARB, ContextFlags,
+			WGL_CONTEXT_PROFILE_MASK_ARB, WGL_CONTEXT_CORE_PROFILE_BIT_ARB,
 			0 // End of attributes list
 		};
 	if (!QueryOnly)
@@ -1004,9 +1077,13 @@ UBOOL UXOpenGLRenderDevice::CreateOpenGLContext(void* Window, INT NewColorBytes,
 #endif
 
 	Description = appFromAnsi((const ANSICHAR *)glGetString(GL_RENDERER));
+	const FString VendorString = appFromAnsi((const ANSICHAR *)glGetString(GL_VENDOR));
+	IsAMD = VendorString.InStr(TEXT("ATI")) != -1 ||
+		VendorString.InStr(TEXT("AMD")) != -1 ||
+		VendorString.InStr(TEXT("Advanced Micro Devices")) != -1;
 	if (LogDeviceInfo())
 	{
-		debugf(NAME_Init, TEXT("GL_VENDOR     : %s"), appFromAnsi((const ANSICHAR *)glGetString(GL_VENDOR)));
+		debugf(NAME_Init, TEXT("GL_VENDOR     : %s"), *VendorString);
 		debugf(NAME_Init, TEXT("GL_RENDERER   : %s"), appFromAnsi((const ANSICHAR *)glGetString(GL_RENDERER)));
 		debugf(NAME_Init, TEXT("GL_VERSION    : %s"), appFromAnsi((const ANSICHAR *)glGetString(GL_VERSION)));
 		debugf(NAME_Init, TEXT("GL_SHADING_LANGUAGE_VERSION    : %s"), appFromAnsi((const ANSICHAR *)glGetString(GL_SHADING_LANGUAGE_VERSION)));
@@ -1064,8 +1141,15 @@ UBOOL UXOpenGLRenderDevice::CreateOpenGLContext(void* Window, INT NewColorBytes,
 void UXOpenGLRenderDevice::MakeCurrent()
 {
 	guard(UXOpenGLRenderDevice::MakeCurrent);
-	#if SDLBUILD
-//	if (!CurrentGLContext || CurrentGLContext != glContext)
+#if SDLBUILD
+	// stijn: don't decide whether to skip the real MakeCurrent call based on our own
+	// cached CurrentGLContext. Other SDL windows in this process (e.g., a SoftDrv
+	// viewport doing SDL_GetWindowSurface/SDL_UpdateWindowSurface) can change the actual
+	// current GL context out from under us without going through this function. If we
+	// trust the stale cache, we wrongly skip re-binding and end up issuing GL calls
+	// against no/the wrong context, so nothing gets drawn. Ask the windowing layer what's
+	// ACTUALLY current instead.
+	if (XOpenGLGetCurrentContext() != glContext)
 	{
 		bool Result = XOpenGLMakeCurrent(Window, glContext);
 		if (!Result)
@@ -1146,6 +1230,25 @@ void UXOpenGLRenderDevice::SetPermanentState()
 UBOOL UXOpenGLRenderDevice::SetRes(INT NewX, INT NewY, INT NewColorBytes, UBOOL Fullscreen)
 {
 	guard(UXOpenGLRenderDevice::SetRes);
+
+	// WinDrv's fullscreen transition (ResizeViewport) calls Window->MoveWindow() before it
+	// updates its own BlitFlags member. MoveWindow synchronously pumps a WM_SIZE, and that
+	// handler - seeing BlitFlags not yet marked fullscreen - calls back into RenDev->SetRes()
+	// as a nested, re-entrant call while this (real) call is still in progress. Reacting to
+	// that nested call as if it were an independent request corrupts the in-progress
+	// transition (observed as an immediate fullscreen->windowed bounce on Alt+Enter), so just
+	// ignore any SetRes call that arrives while we're already inside one.
+	static UBOOL bReentrant = 0;
+	if (bReentrant)
+	{
+		debugf(TEXT("XOpenGL: Ignoring reentrant SetRes call during an in-progress resolution change"));
+		return 1;
+	}
+	struct FReentrancyGuard
+	{
+		FReentrancyGuard()  { bReentrant = 1; }
+		~FReentrancyGuard() { bReentrant = 0; }
+	} ReentrancyGuard;
 
 	DesiredColorBits = NewColorBytes <= 2 ? 16 : 32;
 	DesiredStencilBits = NewColorBytes <= 2 ? 0 : 8;
@@ -1269,7 +1372,8 @@ UBOOL UXOpenGLRenderDevice::SetRes(INT NewX, INT NewY, INT NewColorBytes, UBOOL 
 	CurrentGLContext = NULL;
 #endif
 
-	// (Re)init OpenGL rendering context.
+	// (Re)init OpenGL rendering context. A failed create/proc-load must abort SetRes (else Flush ->
+	// SetPermanentState calls a NULL gl* and crashes) so TryRenderDevice falls back to another device.
 	if (glContext)
 		MakeCurrent();
 	else if (!CreateOpenGLContext(Viewport->GetWindow(), NewColorBytes))
@@ -1277,6 +1381,11 @@ UBOOL UXOpenGLRenderDevice::SetRes(INT NewX, INT NewY, INT NewColorBytes, UBOOL 
 		GWarn->Logf(TEXT("XOpenGL: no usable OpenGL context"));
 		return 0;
 	}
+
+#if XOPENGL_DXGI
+	if (ReduceMouseLag && !UsingDXGISwapchain)
+		InitDXGISwapchain(Viewport->PhysicalSizeX, Viewport->PhysicalSizeY);
+#endif
 
 	// Flush textures.
 	Flush(1);
@@ -1453,13 +1562,9 @@ void UXOpenGLRenderDevice::Flush(UBOOL AllowPrecache)
 	TArray<GLuint> Binds;
 	for (TOpenGLMap<QWORD, FCachedTexture>::TIterator It(*BindMap); It; ++It)
 	{
-		if (UsingBindlessTextures)
-		{
-			if (It.Value().BindlessTexHandle && glIsTextureHandleResidentARB(It.Value().BindlessTexHandle))
-				glMakeTextureHandleNonResidentARB(It.Value().BindlessTexHandle);
-			if (It.Value().NoSmoothBindlessTexHandle && glIsTextureHandleResidentARB(It.Value().NoSmoothBindlessTexHandle))
-				glMakeTextureHandleNonResidentARB(It.Value().NoSmoothBindlessTexHandle);
-		}
+		FCachedTexture& Cached = It.Value();
+		SetTextureHandleResidency(Cached.BindlessTexHandle, Cached.BindlessTexResident, FALSE);
+		SetTextureHandleResidency(Cached.NoSmoothBindlessTexHandle, Cached.NoSmoothBindlessTexResident, FALSE);
 
 		glDeleteSamplers(1, &It.Value().Sampler);
 		if (It.Value().NoSmoothSampler)
@@ -1468,12 +1573,12 @@ void UXOpenGLRenderDevice::Flush(UBOOL AllowPrecache)
 		It.Value().BindlessTexHandle = 0;
 		It.Value().NoSmoothBindlessTexHandle = 0;
 		if (It.Value().Id)
-		{
-			glDeleteTextures(1, &It.Value().Id);
-			Binds.AddItem(It.Value().Id);
-		}
+			Binds.AddItem(It.Value().Id); // deleted in one call below
 	}
 	BindMap->Empty();
+	NumResidentTexHandles = 0;
+	appMemzero(CachedTexturesByKind, sizeof(CachedTexturesByKind));
+	CachedAtlasTextures = 0;
 
 	if (Binds.Num())
 		glDeleteTextures(Binds.Num(), (GLuint*)&Binds(0));
@@ -1596,7 +1701,11 @@ void UXOpenGLRenderDevice::SetSceneNode(FSceneNode* Frame)
 	else if (BumpMaps) // stijn: TODO: We need this to prevent lights from jumping around. This indicates there's some problem in Render!
 		UpdateCoords(Frame);
 #endif
-	if (StoredGamma != GetViewportGamma(Viewport) || StoredOneXBlending != OneXBlending || StoredActorXBlending != ActorXBlending)
+	if (StoredGamma != GetViewportGamma(Viewport) || StoredOneXBlending != OneXBlending || StoredActorXBlending != ActorXBlending
+#if XOPENGL_DXGI
+		|| StoredUsingDXGISwapchain != UsingDXGISwapchain
+#endif
+		)
 		SetFrameStateUniforms();
 
 	// Set clip planes.
@@ -1701,6 +1810,15 @@ void UXOpenGLRenderDevice::SetFrameStateUniforms()
 	FrameState->Gamma = StoredGamma;
 	FrameState->LightColorIntensity = ActorXBlending ? 1.f : 1.5f;
 	FrameState->LightMapIntensity = OneXBlending ? 2.f : 4.f;
+#if XOPENGL_DXGI
+	// The DXGI interop backbuffer is read back by D3D with a top-down (D3D) row order,
+	// while we rendered into it with GL's bottom-up convention, so the post-process pass
+	// needs to flip vertically to compensate (mirrors AntiDrv's YScale trick).
+	StoredUsingDXGISwapchain = UsingDXGISwapchain;
+	FrameState->YScale = UsingDXGISwapchain ? -1.f : 1.f;
+#else
+	FrameState->YScale = 1.f;
+#endif
 	FrameStateBuffer.Bind();
 	FrameStateBuffer.BufferData(true);
 }
@@ -1789,7 +1907,7 @@ BYTE UXOpenGLRenderDevice::PushClipPlane(const FPlane& Plane)
 	if (NumClipPlanes == MaxClippingPlanes)
 		return 2;
 
-	Shaders[ActiveProgram]->Flush(false);
+	FlushBatchedPrograms();
 
 	glEnable(GL_CLIP_DISTANCE0 + NumClipPlanes);
 
@@ -1812,7 +1930,7 @@ BYTE UXOpenGLRenderDevice::PopClipPlane()
 	if (NumClipPlanes == 0)
 		return 2;
 
-	Shaders[ActiveProgram]->Flush(false);
+	FlushBatchedPrograms();
 
 	--NumClipPlanes;
 	glDisable(GL_CLIP_DISTANCE0 + NumClipPlanes);
@@ -1878,9 +1996,20 @@ void UXOpenGLRenderDevice::UpdateRenderFBO(INT Width, INT Height)
 
 		// Single-sample resolve FBO: RenderColorTexture as the only attachment.
 		// glBlitFramebuffer resolves MSAA into this at the end of each frame.
+		// It also gets its own depth/stencil attachment so hit testing can render directly into
+		// it instead of into the multisampled RenderFBO -- resolving MSAA averages neighboring
+		// subsamples together, which corrupts the exact, unblended "ID colors" hit testing relies
+		// on at almost every pixel along a thin or diagonal edge. A color-only blit never touches
+		// this attachment, so it doesn't interfere with the normal MSAA resolve path.
 		glGenFramebuffers(1, &RenderResolvedFBO);
 		glBindFramebuffer(GL_FRAMEBUFFER, RenderResolvedFBO);
 		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, RenderColorTexture, 0);
+
+		glGenRenderbuffers(1, &RenderResolvedDepthAttachment);
+		glBindRenderbuffer(GL_RENDERBUFFER, RenderResolvedDepthAttachment);
+		glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, Width, Height);
+		glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, RenderResolvedDepthAttachment);
+		glBindRenderbuffer(GL_RENDERBUFFER, 0);
 
 		Status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
 		glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -1924,7 +2053,8 @@ void UXOpenGLRenderDevice::UpdateRenderFBO(INT Width, INT Height)
 
 void UXOpenGLRenderDevice::DestroyRenderFBO()
 {
-	if (RenderDepthAttachment) { glDeleteRenderbuffers(1, &RenderDepthAttachment); RenderDepthAttachment = 0; }
+	if (RenderDepthAttachment)         { glDeleteRenderbuffers(1, &RenderDepthAttachment);         RenderDepthAttachment = 0; }
+	if (RenderResolvedDepthAttachment) { glDeleteRenderbuffers(1, &RenderResolvedDepthAttachment); RenderResolvedDepthAttachment = 0; }
 	if (RenderColorMSAA)       { glDeleteRenderbuffers(1, &RenderColorMSAA);       RenderColorMSAA = 0; }
 	if (RenderColorTexture)    { glDeleteTextures(1, &RenderColorTexture);         RenderColorTexture = 0; }
 	if (RenderResolvedFBO)     { glDeleteFramebuffers(1, &RenderResolvedFBO);      RenderResolvedFBO = 0; }
@@ -1933,6 +2063,334 @@ void UXOpenGLRenderDevice::DestroyRenderFBO()
 	RenderFBOHeight = 0;
 	RenderFBOBound  = FALSE;
 }
+
+/*-----------------------------------------------------------------------------
+	DXGI low-latency swapchain (WGL_NV_DX_interop) - ReduceMouseLag.
+-----------------------------------------------------------------------------*/
+
+#if XOPENGL_DXGI
+
+bool UXOpenGLRenderDevice::CreateDXGIFramebuffer(
+	INT             Width,
+	INT             Height,
+	HANDLE          hDev,
+	ID3D11Device*   pDevice,
+	IDXGISwapChain* pSwapChain)
+{
+	//
+	// stijn: we're supposed to be able to attach the DXGI swapchain's back buffer to an OpenGL FBO
+	// as its color attachment, but this does not seem to work on nvidia drivers.
+	// Instead, we'll create a "proxy" texture, use it as a render target, and copy its
+	// contents to the back buffer during present.
+	// This is not ideal, but it works, and it still allows us to reduce input latency
+	// to native d3d11 levels.
+	//
+
+	D3D11_TEXTURE2D_DESC TexDesc = {};
+	TexDesc.Width                = Width;
+	TexDesc.Height               = Height;
+	TexDesc.MipLevels            = 1;
+	TexDesc.ArraySize            = 1;
+	TexDesc.Format               = XOPENGL_DXGI_FORMAT;
+	TexDesc.SampleDesc.Count     = 1;
+	TexDesc.Usage                = D3D11_USAGE_DEFAULT;
+	TexDesc.BindFlags            = D3D11_BIND_RENDER_TARGET;
+	pDevice->CreateTexture2D(&TexDesc, nullptr, (ID3D11Texture2D**)&DXGIInteropTextureD3D);
+
+	// Now create an OpenGL name for this native d3d11 texture
+	glGenTextures(1, &DXGIInteropTextureGL);
+
+	// And register the texture with WGL_NV_DX_interop so we can use it as an FBO attachment
+	HANDLE hBB = wglDXRegisterObjectNV(
+		hDev,
+		DXGIInteropTextureD3D,
+		DXGIInteropTextureGL,
+		GL_TEXTURE_2D,
+		WGL_ACCESS_WRITE_DISCARD_NV);
+
+	if (!hBB)
+	{
+		debugf(TEXT("XOpenGL: wglDXRegisterObjectNV failed. ReduceMouseLag will have no effect."));
+		glDeleteTextures(1, &DXGIInteropTextureGL);
+		DXGIInteropTextureGL = 0;
+		wglDXCloseDeviceNV(hDev);
+		((ID3D11Texture2D*)DXGIInteropTextureD3D)->Release();
+		DXGIInteropTextureD3D = nullptr;
+		pSwapChain->Release();
+		pDevice->Release();
+		return false;
+	}
+
+	// Create the FBO here
+	GLuint FB = 0;
+	glGenFramebuffers(1, &FB);
+
+	// lock the texture so OpenGL can actually see its memory
+	verify(wglDXLockObjectsNV(hDev, 1, &hBB));
+
+	// setup the FBO while the memory is valid
+	glBindFramebuffer(GL_FRAMEBUFFER, FB);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, DXGIInteropTextureGL, 0);
+
+	// Make sure GL draws to the correct color attachment
+	GLenum DrawBuffers[] = { GL_COLOR_ATTACHMENT0 };
+	glDrawBuffers(1, DrawBuffers);
+
+	// force the driver to evaluate and cache the COMPLETE status
+	GLenum FBOStatus = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+	if (FBOStatus != GL_FRAMEBUFFER_COMPLETE)
+		debugf(NAME_Warning, TEXT("XOpenGL: DXGI interop FBO is incomplete! Status: 0x%x"), FBOStatus);
+
+	glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+	// unlock the resource now that the FBO is safely built
+	verify(wglDXUnlockObjectsNV(hDev, 1, &hBB));
+
+	hDXBackBuffer   = hBB;
+	DXGIFramebuffer = FB;
+
+	return true;
+}
+
+void UXOpenGLRenderDevice::InitDXGISwapchain(INT Width, INT Height)
+{
+	guard(UXOpenGLRenderDevice::InitDXGISwapchain);
+
+	if (!SUPPORTS_WGL_NV_DX_interop)
+	{
+		wglDXOpenDeviceNV       = (PFNWGLDXOPENDEVICENVPROC)wglGetProcAddress("wglDXOpenDeviceNV");
+		wglDXCloseDeviceNV      = (PFNWGLDXCLOSEDEVICENVPROC)wglGetProcAddress("wglDXCloseDeviceNV");
+		wglDXRegisterObjectNV   = (PFNWGLDXREGISTEROBJECTNVPROC)wglGetProcAddress("wglDXRegisterObjectNV");
+		wglDXUnregisterObjectNV = (PFNWGLDXUNREGISTEROBJECTNVPROC)wglGetProcAddress("wglDXUnregisterObjectNV");
+		wglDXLockObjectsNV      = (PFNWGLDXLOCKOBJECTSNVPROC)wglGetProcAddress("wglDXLockObjectsNV");
+		wglDXUnlockObjectsNV    = (PFNWGLDXUNLOCKOBJECTSNVPROC)wglGetProcAddress("wglDXUnlockObjectsNV");
+		SUPPORTS_WGL_NV_DX_interop = wglDXOpenDeviceNV && wglDXCloseDeviceNV && wglDXRegisterObjectNV &&
+									 wglDXUnregisterObjectNV && wglDXLockObjectsNV && wglDXUnlockObjectsNV;
+		if (SUPPORTS_WGL_NV_DX_interop)
+			debugf(TEXT("XOpenGL: WGL_NV_DX_interop supported."));
+		else
+			debugf(TEXT("XOpenGL: WGL_NV_DX_interop not supported. ReduceMouseLag will have no effect."));
+	}
+
+	if (!SUPPORTS_WGL_NV_DX_interop)
+		return;
+
+	D3D_FEATURE_LEVEL    FeatureLevel;
+	ID3D11Device*        pDevice  = nullptr;
+	ID3D11DeviceContext* pContext = nullptr;
+
+	UINT DeviceFlags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+
+	HRESULT hr = D3D11CreateDevice(
+		nullptr,
+		D3D_DRIVER_TYPE_HARDWARE,
+		nullptr,
+		DeviceFlags,
+		nullptr,
+		0,
+		D3D11_SDK_VERSION,
+		&pDevice,
+		&FeatureLevel,
+		&pContext);
+
+	if (FAILED(hr))
+	{
+		debugf(TEXT("XOpenGL: D3D11CreateDevice failed (0x%08X). ReduceMouseLag will have no effect."), hr);
+		return;
+	}
+	pContext->Release();
+
+	// Reduce GPU queue depth to 1 frame for lower input latency.
+	IDXGIDevice1* pDXGIDevice1 = nullptr;
+	if (SUCCEEDED(pDevice->QueryInterface(__uuidof(IDXGIDevice1), (void**)&pDXGIDevice1)))
+	{
+		pDXGIDevice1->SetMaximumFrameLatency(1);
+		pDXGIDevice1->Release();
+	}
+
+	// Walk up to the DXGI factory that created the adapter.
+	IDXGIDevice*  pDXGIDev = nullptr;
+	IDXGIAdapter* pAdapter = nullptr;
+	IDXGIFactory* pFactory = nullptr;
+	pDevice->QueryInterface(__uuidof(IDXGIDevice), (void**)&pDXGIDev);
+	pDXGIDev->GetAdapter(&pAdapter);
+	pAdapter->GetParent(__uuidof(IDXGIFactory), (void**)&pFactory);
+	pAdapter->Release();
+	pDXGIDev->Release();
+
+	// We manage windowed<->borderless-fullscreen transitions ourselves (see WinViewport.cpp,
+	// which just restyles/resizes the same HWND). Without this, DXGI's own window-change
+	// monitoring can decide to intervene when it sees the window grow to cover the whole
+	// monitor, which fights with our explicit ResizeDXGISwapchain/ResizeBuffers calls and
+	// leaves the swapchain in a broken state after a windowed->fullscreen transition.
+	pFactory->MakeWindowAssociation(hWnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
+
+	// Check if we can disable vsync-based presentation and use tearing instead.
+	IDXGIFactory5* Factory5;
+	if (SUCCEEDED(pFactory->QueryInterface(__uuidof(IDXGIFactory5), (void**)&Factory5)))
+	{
+		Factory5->CheckFeatureSupport(
+			DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+			&DXGISupportsTearing,
+			sizeof(DXGISupportsTearing));
+		Factory5->Release();
+	}
+
+	// Try flip-discard (Windows 10+) first, fall back to blit-discard.
+	DXGI_SWAP_CHAIN_DESC Desc = {};
+	Desc.BufferDesc.Width     = Width;
+	Desc.BufferDesc.Height    = Height;
+	Desc.BufferDesc.Format    = XOPENGL_DXGI_FORMAT;
+	Desc.SampleDesc.Count     = 1;
+	Desc.BufferUsage          = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+	Desc.OutputWindow         = hWnd;
+	Desc.Windowed             = TRUE;
+	Desc.SwapEffect           = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+	Desc.BufferCount          = 2;
+	Desc.Flags                = DXGISupportsTearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
+	DXGISwapChainFlags        = Desc.Flags;
+
+	IDXGISwapChain* pSwapChain = nullptr;
+	hr                         = pFactory->CreateSwapChain(pDevice, &Desc, &pSwapChain);
+	if (FAILED(hr))
+	{
+		Desc.SwapEffect  = DXGI_SWAP_EFFECT_DISCARD;
+		Desc.BufferCount = 1;
+		hr               = pFactory->CreateSwapChain(pDevice, &Desc, &pSwapChain);
+	}
+	pFactory->Release();
+
+	if (FAILED(hr))
+	{
+		debugf(TEXT("XOpenGL: DXGI swapchain creation failed (0x%08X). ReduceMouseLag will have no effect."), hr);
+		pDevice->Release();
+		return;
+	}
+
+	// Open the D3D11 device for WGL interop.
+	HANDLE hDev = wglDXOpenDeviceNV(pDevice);
+	if (!hDev)
+	{
+		debugf(TEXT("XOpenGL: wglDXOpenDeviceNV failed. ReduceMouseLag will have no effect."));
+		pSwapChain->Release();
+		pDevice->Release();
+		return;
+	}
+
+	if (CreateDXGIFramebuffer(Width, Height, hDev, pDevice, pSwapChain))
+	{
+		pD3D11Device       = pDevice;
+		pDXGISwapChain     = pSwapChain;
+		hDXDevice          = hDev;
+		DXGIWidth          = Width;
+		DXGIHeight         = Height;
+		UsingDXGISwapchain = 1;
+
+		debugf(TEXT("XOpenGL: DXGI swapchain initialized for ReduceMouseLag (%dx%d)."), Width, Height);
+	}
+
+	unguard;
+}
+
+void UXOpenGLRenderDevice::DestroyDXGISwapchain()
+{
+	guard(UXOpenGLRenderDevice::DestroyDXGISwapchain);
+
+	if (!UsingDXGISwapchain)
+		return;
+
+	if (hDXBackBuffer)
+	{
+		wglDXUnregisterObjectNV(hDXDevice, hDXBackBuffer);
+		hDXBackBuffer = nullptr;
+	}
+	if (DXGIFramebuffer)
+	{
+		glDeleteFramebuffers(1, &DXGIFramebuffer);
+		DXGIFramebuffer = 0;
+	}
+	if (DXGIInteropTextureGL)
+	{
+		glDeleteTextures(1, &DXGIInteropTextureGL);
+		DXGIInteropTextureGL = 0;
+	}
+	if (DXGIInteropTextureD3D)
+	{
+		((ID3D11Texture2D*)DXGIInteropTextureD3D)->Release();
+		DXGIInteropTextureD3D = nullptr;
+	}
+	if (hDXDevice)
+	{
+		wglDXCloseDeviceNV(hDXDevice);
+		hDXDevice = nullptr;
+	}
+	if (pDXGISwapChain)
+	{
+		((IDXGISwapChain*)pDXGISwapChain)->SetFullscreenState(FALSE, nullptr);
+		((IDXGISwapChain*)pDXGISwapChain)->Release();
+		pDXGISwapChain = nullptr;
+	}
+	if (pD3D11Device)
+	{
+		ID3D11DeviceContext* pContext = nullptr;
+		((ID3D11Device*)pD3D11Device)->GetImmediateContext(&pContext);
+		if (pContext)
+		{
+			pContext->ClearState();
+			pContext->Flush();
+			pContext->Release();
+		}
+
+		((ID3D11Device*)pD3D11Device)->Release();
+		pD3D11Device = nullptr;
+	}
+
+	UsingDXGISwapchain = 0;
+
+	unguard;
+}
+
+void UXOpenGLRenderDevice::ResizeDXGISwapchain(INT Width, INT Height)
+{
+	guard(UXOpenGLRenderDevice::ResizeDXGISwapchain);
+
+	if (!UsingDXGISwapchain || (Width == DXGIWidth && Height == DXGIHeight) || Width <= 0 || Height <= 0)
+		return;
+
+	// Unregister the old backbuffer from the interop layer.
+	wglDXUnregisterObjectNV(hDXDevice, hDXBackBuffer);
+	hDXBackBuffer = nullptr;
+	glDeleteFramebuffers(1, &DXGIFramebuffer);
+	glDeleteTextures(1, &DXGIInteropTextureGL);
+	DXGIFramebuffer      = 0;
+	DXGIInteropTextureGL = 0;
+	if (DXGIInteropTextureD3D)
+	{
+		((ID3D11Texture2D*)DXGIInteropTextureD3D)->Release();
+		DXGIInteropTextureD3D = nullptr;
+	}
+
+	HRESULT hr = ((IDXGISwapChain*)pDXGISwapChain)
+		->ResizeBuffers(0, Width, Height, XOPENGL_DXGI_FORMAT, DXGISwapChainFlags);
+	if (FAILED(hr))
+	{
+		debugf(TEXT("XOpenGL: DXGI ResizeBuffers failed (0x%08X). Disabling ReduceMouseLag."), hr);
+		DestroyDXGISwapchain();
+		return;
+	}
+
+	if (CreateDXGIFramebuffer(Width, Height, hDXDevice, (ID3D11Device*)pD3D11Device, (IDXGISwapChain*)pDXGISwapChain))
+	{
+		DXGIWidth  = Width;
+		DXGIHeight = Height;
+
+		debugf(TEXT("XOpenGL: Resized DXGI swapchain (%dx%d)"), Width, Height);
+	}
+
+	unguard;
+}
+
+#endif // XOPENGL_DXGI
 
 static INT LockCount = 0;
 void UXOpenGLRenderDevice::Lock(FPlane InFlashScale, FPlane InFlashFog, FPlane ScreenClear, DWORD RenderLockFlags, BYTE* InHitData, INT* InHitSize)
@@ -1946,9 +2404,16 @@ void UXOpenGLRenderDevice::Lock(FPlane InFlashScale, FPlane InFlashFog, FPlane S
 
 	RenderFBOBound = FALSE;
 	UpdateRenderFBO(Viewport->SizeX, Viewport->SizeY);
-	if (RenderFBO)
+
+	// stijn: hit testing decodes exact per-pixel "ID colors" to figure out which object was
+	// clicked. Resolving MSAA averages neighboring subsamples together, which corrupts almost
+	// every pixel along a thin or diagonal edge (i.e. nearly the whole line, for a diagonal one).
+	// Render hit-test frames directly into the single-sample resolved FBO instead of the
+	// multisampled one, so there's no resolve step to blend hit colors together.
+	const GLuint FBOToBind = (InHitData && UseAA && RenderResolvedFBO) ? RenderResolvedFBO : RenderFBO;
+	if (FBOToBind)
 	{
-		glBindFramebuffer(GL_FRAMEBUFFER, RenderFBO);
+		glBindFramebuffer(GL_FRAMEBUFFER, FBOToBind);
 		glViewport(0, 0, Viewport->SizeX, Viewport->SizeY);
 		RenderFBOBound = TRUE;
 	}
@@ -2000,6 +2465,19 @@ void UXOpenGLRenderDevice::Lock(FPlane InFlashScale, FPlane InFlashFog, FPlane S
 		EditorStateBuffer.BufferData(true);
 	}
 
+	// Decide, once per pass (matching RendMap's own lifetime above -- never changes mid-pass),
+	// whether Gouraud draws need real per-vertex normals this pass: bump mapping (session-wide
+	// config) or the editor's REN_Normals debug view, both only in an engine whose shaders are built with
+	// OPT_BumpMaps/REN_Normals (Unreal 227). See DrawGouraudProgram::bNeedNormalsThisPass.
+	if (auto GouraudShader = static_cast<DrawGouraudProgram*>(Shaders[Gouraud_Prog]))
+	{
+#if ENGINE_VERSION==227
+		GouraudShader->bNeedNormalsThisPass = BumpMaps || (GIsEditor && Viewport->Actor->RendMap == REN_Normals);
+#else
+		GouraudShader->bNeedNormalsThisPass = false;
+#endif
+	}
+
 	LockHit(InHitData, InHitSize);
 	unguard;
 }
@@ -2013,9 +2491,16 @@ void UXOpenGLRenderDevice::Unlock(UBOOL Blit)
 
 	SetProgram(No_Prog);
 
+	// Everything batched this frame has been submitted now (switching to No_Prog drains every
+	// program), so no pending draw can still reference a texture we evict here.
+	TextureCacheFrame++;
+	EvictUnusedTextures();
+
 	if (RenderFBOBound)
 	{
-		if (UseAA && RenderResolvedFBO)
+		// stijn: hit-test frames were rendered directly into their target FBO (see Lock()), so
+		// there's nothing to resolve -- just discard the depth/stencil we don't need to keep.
+		if (!HitTesting() && UseAA && RenderResolvedFBO)
 		{
 			glBindFramebuffer(GL_READ_FRAMEBUFFER, RenderFBO);
 			glBindFramebuffer(GL_DRAW_FRAMEBUFFER, RenderResolvedFBO);
@@ -2038,7 +2523,20 @@ void UXOpenGLRenderDevice::Unlock(UBOOL Blit)
 		glBindFramebuffer(GL_FRAMEBUFFER, 0);
 		if (Blit)
 		{
+#if XOPENGL_DXGI
+			if (UsingDXGISwapchain)
+			{
+				ResizeDXGISwapchain(Viewport->PhysicalSizeX, Viewport->PhysicalSizeY);
+				if (UsingDXGISwapchain) // ResizeDXGISwapchain may have disabled it on failure
+					verify(wglDXLockObjectsNV(hDXDevice, 1, &hDXBackBuffer));
+			}
+#endif
+
 			SetProgram(PostProcess_Prog);
+#if XOPENGL_DXGI
+			if (UsingDXGISwapchain)
+				glBindFramebuffer(GL_FRAMEBUFFER, DXGIFramebuffer);
+#endif
 #if XOGL_UE1_V4XX
 			// v400's UViewport has no PhysicalSizeX/Y; the drawable is SizeX x SizeY.
 			static_cast<PostProcessProgram*>(Shaders[PostProcess_Prog])->Draw(RenderColorTexture, Viewport->SizeX, Viewport->SizeY);
@@ -2056,7 +2554,50 @@ void UXOpenGLRenderDevice::Unlock(UBOOL Blit)
 			SDL_GL_SwapWindow(Window);
 #endif
 #else
-			verify(SwapBuffers(hDC));
+# if XOPENGL_DXGI
+			if (UsingDXGISwapchain)
+			{
+				// Make the D3D device's back buffer see what we just rendered, then present it
+				// through the low-latency DXGI flip-model swapchain instead of wglSwapBuffers.
+				glFlush();
+				verify(wglDXUnlockObjectsNV(hDXDevice, 1, &hDXBackBuffer));
+				glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+				ID3D11Texture2D* pBackBuf = nullptr;
+				HRESULT hrGetBuffer = ((IDXGISwapChain*)pDXGISwapChain)->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&pBackBuf);
+				if (FAILED(hrGetBuffer))
+					debugf(NAME_Warning, TEXT("XOpenGL: DXGI GetBuffer failed (0x%08X)"), hrGetBuffer);
+
+				ID3D11DeviceContext* pDXContext = nullptr;
+				((ID3D11Device*)pD3D11Device)->GetImmediateContext(&pDXContext);
+
+				if (pDXContext && pBackBuf && DXGIInteropTextureD3D)
+				{
+					pDXContext->CopyResource(pBackBuf, (ID3D11Texture2D*)DXGIInteropTextureD3D);
+					pDXContext->Release();
+				}
+				if (pBackBuf)
+					pBackBuf->Release();
+
+				UINT PresentFlags = 0;
+				UINT SyncInterval = UseVSync != VS_Off ? 1 : 0;
+
+				// Only allow tearing if VSync is off, the hardware supports it, and we're not
+				// in (borderless) fullscreen. DXGI appears to reject DXGI_PRESENT_ALLOW_TEARING
+				// with DXGI_ERROR_INVALID_CALL once our window exactly covers its output, even
+				// though we never call SetFullscreenState(TRUE) ourselves (we stay Windowed=TRUE
+				// the whole time) - this was producing a Present failure on every frame (a frozen
+				// screen) right after a windowed->fullscreen transition.
+				if (SyncInterval == 0 && DXGISupportsTearing && !WasFullscreen)
+					PresentFlags |= DXGI_PRESENT_ALLOW_TEARING;
+
+				HRESULT hrPresent = ((IDXGISwapChain*)pDXGISwapChain)->Present(SyncInterval, PresentFlags);
+				if (FAILED(hrPresent))
+					debugf(NAME_Warning, TEXT("XOpenGL: DXGI Present failed (0x%08X)"), hrPresent);
+			}
+			else
+# endif // XOPENGL_DXGI
+				verify(SwapBuffers(hDC));
 #endif
 		}
 		else
@@ -2067,34 +2608,6 @@ void UXOpenGLRenderDevice::Unlock(UBOOL Blit)
 
 		RenderFBOBound = FALSE;
 	}	
-
-    // Check for optional frame rate limit
-    // The implementation below is plain wrong in many ways, but been working ever since in UTGLR's.
-    // I am not happy with this solution, but it will do the trick for now...
-#if UTGLRFRAMELIMIT
-	if (FrameRateLimit >= 20)
-    {
-		FTime curFrameTimestamp;
-
-		float timeDiff = 0.f;
-		float rcpFrameRateLimit = 0.f;
-
-		curFrameTimestamp = appSeconds();
-		timeDiff = curFrameTimestamp - prevFrameTimestamp;
-		prevFrameTimestamp = curFrameTimestamp;
-
-		rcpFrameRateLimit = 1.0f / FrameRateLimit;
-		if (timeDiff < rcpFrameRateLimit)
-        {
-			float sleepTime;
-
-			sleepTime = rcpFrameRateLimit - timeDiff;
-			appSleep(sleepTime);
-
-			prevFrameTimestamp = appSeconds();
-		}
-    }
-#endif
 
 	--LockCount;
 	UnlockHit(Blit);
@@ -2200,8 +2713,29 @@ void UXOpenGLRenderDevice::SetProgram(INT NextProgram)
 
 	if (ActiveProgram != NextProgram)
 	{
-		// Flush the old program
-		Shaders[ActiveProgram]->DeactivateShader();
+		const bool OldIsBatchedPair = (ActiveProgram == Complex_Prog || ActiveProgram == Gouraud_Prog);
+		const bool NewIsBatchedPair = (NextProgram   == Complex_Prog || NextProgram   == Gouraud_Prog);
+
+		if (OldIsBatchedPair && NewIsBatchedPair)
+		{
+			// Switching between our two batched-opaque programs: leave the outgoing one's buffer
+			// as-is instead of flushing it here. It'll get drawn later, either when it fills up,
+			// its specialization changes, or something requires its draw order to be pinned
+			// against the other program's pending data (see DrawComplexSurface/PrepareGouraudCall).
+		}
+		else if (OldIsBatchedPair)
+		{
+			// Leaving the batched pair (e.g. to draw a HUD tile or start post-processing): either
+			// Complex_Prog or Gouraud_Prog may be holding undrained data accumulated across
+			// earlier switches within the pair, not just whichever of them was actually active --
+			// drain both before we move on.
+			FlushBatchedPrograms();
+		}
+		else
+		{
+			// Flush the old program
+			Shaders[ActiveProgram]->DeactivateShader();
+		}
 
 		// Switch and initialize the new program
 		PrevProgram = ActiveProgram;
@@ -2213,12 +2747,57 @@ void UXOpenGLRenderDevice::SetProgram(INT NextProgram)
 	unguard;
 }
 
+void UXOpenGLRenderDevice::FlushInactiveBatchedProgram(INT ProgramIndex)
+{
+	if (ProgramIndex == ActiveProgram)
+		return;
+
+	ShaderProgram* Program = Shaders[ProgramIndex];
+	if (!Program || !Program->HasPendingData())
+		return;
+
+	// Temporarily bind this program's own buffers/GL program so its draw call comes out right
+	Program->ActivateShader();
+	Program->Flush(false);
+
+	// Restore whatever program is genuinely active right now, so the caller can keep
+	// buffering/drawing into it normally afterward
+	Shaders[ActiveProgram]->ActivateShader();
+}
+
+void UXOpenGLRenderDevice::FlushBatchedPrograms()
+{
+	// Only Complex_Prog and Gouraud_Prog are ever allowed to hold data while they aren't the
+	// active program (see SetProgram), so this loop is a no-op for every other shader -- but
+	// looping generically here means this stays correct without changes if that set ever grows.
+	for (INT i = 0; i < Max_Prog; ++i)
+		if (i != ActiveProgram)
+			FlushInactiveBatchedProgram(i);
+
+	Shaders[ActiveProgram]->Flush(false);
+}
+
+void UXOpenGLRenderDevice::FlushProgramsUsingTextureUnit(INT Multi)
+{
+	// stijn: without bindless textures, every texture switch used to drain both Complex_Prog and
+	// Gouraud_Prog, even though most switches happen on units (lightmap, fogmap, detail, ...) that
+	// the other program's pending draws never sample. Only drain the programs that actually care.
+	const DWORD UnitBit = 1u << Multi;
+
+	for (INT i = 0; i < Max_Prog; ++i)
+		if (i != ActiveProgram && Shaders[i] && (Shaders[i]->GetPendingTextureUnits() & UnitBit))
+			FlushInactiveBatchedProgram(i);
+
+	if (Shaders[ActiveProgram]->GetPendingTextureUnits() & UnitBit)
+		Shaders[ActiveProgram]->Flush(false);
+}
+
 #if ENGINE_VERSION==227
 void UXOpenGLRenderDevice::SetDistanceFog(FFogSurf& Surf)
 {
 	// Stop batching
-	Shaders[ActiveProgram]->Flush(false);
-	
+	FlushBatchedPrograms();
+
 	auto DistanceFogInfo = DistanceFogBuffer.GetElementPtr(0);
 	DistanceFogInfo->FogColor = glm::vec4(Surf.FogColor.X, Surf.FogColor.Y, Surf.FogColor.Z, Surf.FogColor.W);
 	DistanceFogInfo->FogStart = Surf.FogDistanceStart;
@@ -2236,7 +2815,7 @@ void UXOpenGLRenderDevice::ResetDistanceFog()
 	auto DistanceFogInfo = DistanceFogBuffer.GetElementPtr(0);
 	if (DistanceFogInfo->FogMode != -1)
 	{
-		Shaders[ActiveProgram]->Flush(false);
+		FlushBatchedPrograms();
 		DistanceFogInfo->FogMode = -1;
 		DistanceFogBuffer.Bind();
 		DistanceFogBuffer.BufferData(true);
@@ -2248,8 +2827,8 @@ void UXOpenGLRenderDevice::ClearZ(FSceneNode* Frame)
 {
 	guard(UXOpenGLRenderDevice::ClearZ);
 
-	Shaders[ActiveProgram]->Flush(false);
-	
+	FlushBatchedPrograms();
+
 	// stijn: you have a serious problem in Engine/Render if you need this SetSceneNode call here!
 #if !MACOSX
 	SetSceneNode(Frame);
@@ -2276,9 +2855,10 @@ void UXOpenGLRenderDevice::ReadPixels(FColor* Pixels)
 
 	MakeCurrent();
 
-	// With UseAA the frame is drawn into the multisampled RenderFBO, which GLES 3 / WebGL 2 cannot read (and
-	// Unlock discards it after the resolve); the resolved frame is in RenderResolvedFBO.
-	const GLuint ReadFBO = (UseAA && RenderResolvedFBO) ? RenderResolvedFBO : RenderFBO;
+	// stijn: RenderFBO is multisampled when UseAA is on, and glReadPixels can't read from a
+	// multisample framebuffer directly -- use the already-resolved copy in that case, just like
+	// the present/blit path does.
+	const GLuint ReadFBO = UseAA && RenderResolvedFBO ? RenderResolvedFBO : RenderFBO;
 	if (ReadFBO)
 		glBindFramebuffer(GL_FRAMEBUFFER, ReadFBO);
 	glReadPixels(0, 0, SizeX, SizeY, GL_RGBA, GL_UNSIGNED_BYTE, Pixels);
@@ -2373,14 +2953,48 @@ void UXOpenGLRenderDevice::Exit()
 	debugf(TEXT("XOpenGL: Exit"));
 	DeviceInfoLogged = 1;
 
+
+#if XOGL_UE1_V4XX
+	// The context is the windowing driver's and still there when the process exits: everything is given back to it.
+	const UBOOL CleanUp = TRUE;
+#else
+	const UBOOL CleanUp = !GIsRequestingExit;
+#endif
+
+	// stijn: Viewport switching in the renderer can make us call
+	// RenDev->Exit outside of Lock/Unlock.  That means we need to
+	// explicitly make our context current here. Otherwise, We will happily
+	// stomp on whatever context was last active...
 	MakeCurrent();
 
-	DestroyRenderFBO();
+	if (GIsRequestingExit)
+		SaveShaderCache();
 
-	if (!GIsEditor && !GIsRequestingExit)
-		Flush(0);
+	if (CleanUp)
+	{
+		if (!GIsEditor && !GIsRequestingExit)
+			Flush(0);
 
-	ResetShaders();
+		DestroyRenderFBO();
+#if XOPENGL_DXGI
+		DestroyDXGISwapchain();
+#endif
+
+		ResetShaders();
+		if (AllContexts.Num() == 0 && SharedBindMap)
+		{
+			delete SharedBindMap;
+			SharedBindMap = NULL;
+		}
+
+		// Delete UBOs
+		FrameStateBuffer.DeleteBuffer();
+		LightInfoBuffer.DeleteBuffer();
+		GlobalClipPlaneBuffer.DeleteBuffer();
+		EditorStateBuffer.DeleteBuffer();
+		DistanceFogBuffer.DeleteBuffer();
+	}
+
 #if XOPENGL_TRANSCODE
 	if (ASTCContext)
 	{
@@ -2388,36 +3002,21 @@ void UXOpenGLRenderDevice::Exit()
 		ASTCContext = NULL;
 	}
 #endif
-	if (AllContexts.Num() == 0 && SharedBindMap)
+
+#if SDLBUILD
+	CurrentGLContext = NULL;
+#if !XOGL_UE1_V4XX // there the context is NSDLViewport's, which destroys it with the window
+	if (!GIsRequestingExit)
 	{
-		delete SharedBindMap;
-		SharedBindMap = NULL;
-	}
-
-	// Delete UBOs
-	FrameStateBuffer.DeleteBuffer();
-	LightInfoBuffer.DeleteBuffer();
-	GlobalClipPlaneBuffer.DeleteBuffer();
-	EditorStateBuffer.DeleteBuffer();
-	DistanceFogBuffer.DeleteBuffer();
-
-	#if SDLBUILD
-#if XOGL_UE1_V4XX
-		// The context is NSDLViewport's, which destroys it with the window: only the references are dropped.
-		CurrentGLContext = NULL;
-		AllContexts.RemoveItem(glContext);
-		glContext = NULL;
-#else
-		CurrentGLContext = NULL;
-
 		XOpenGLMakeCurrent(Window, NULL);
 		XOpenGLDestroyContext(glContext);
-
-		AllContexts.RemoveItem(glContext);
+	}
 #endif
-	#else
+	AllContexts.RemoveItem(glContext);
+	glContext = NULL;
+#else
 	// Shut down this GL context. May fail if window was already destroyed.
-	check(glContext)
+	check(glContext);
 	CurrentGLContext = NULL;
 	wglMakeCurrent(NULL, NULL);
 	wglDeleteContext(glContext);
@@ -2440,62 +3039,6 @@ void UXOpenGLRenderDevice::Exit()
 	TimerEnd();
 #endif
 
-	//Why isn't this set automatically??
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("Description"), *FString::Printf(TEXT("%s"), *Description));
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("NoDrawSimple"), *GetTrueFalse(NoDrawSimple));
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("NoDrawTile"), *FString::Printf(TEXT("%s"), *GetTrueFalse(NoDrawTile)));
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("NoDrawGouraudList"), *FString::Printf(TEXT("%s"), *GetTrueFalse(NoDrawGouraudList)));
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("NoDrawGouraud"), *FString::Printf(TEXT("%s"), *GetTrueFalse(NoDrawGouraud)));
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("NoDrawComplexSurface"), *FString::Printf(TEXT("%s"), *GetTrueFalse(NoDrawComplexSurface)));
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("UseOpenGLDebug"), *FString::Printf(TEXT("%s"), *GetTrueFalse(UseOpenGLDebug)));
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("UseHWClipping"), *FString::Printf(TEXT("%s"), *GetTrueFalse(UseHWClipping)));
-#if UNREAL_OLDUNREAL
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("UseHWLighting"), *FString::Printf(TEXT("%s"), *GetTrueFalse(UseHWLighting)));
-#endif
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("UseBindlessTextures"), *FString::Printf(TEXT("%s"), *GetTrueFalse(UseBindlessTextures)));
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("UseShaderDrawParameters"), *FString::Printf(TEXT("%s"), *GetTrueFalse(UseShaderDrawParameters)));
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("UsePersistentBuffers"), *FString::Printf(TEXT("%s"), *GetTrueFalse(UsePersistentBuffers)));
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("GenerateMipMaps"), *FString::Printf(TEXT("%s"), *GetTrueFalse(GenerateMipMaps)));
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("UseBufferInvalidation"), *FString::Printf(TEXT("%s"), *GetTrueFalse(UseBufferInvalidation)));
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("NoAATiles"), *FString::Printf(TEXT("%s"), *GetTrueFalse(NoAATiles)));
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("DetailTextures"), *FString::Printf(TEXT("%s"), *GetTrueFalse(DetailTextures)));
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("MacroTextures"), *FString::Printf(TEXT("%s"), *GetTrueFalse(MacroTextures)));
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("BumpMaps"), *FString::Printf(TEXT("%s"), *GetTrueFalse(BumpMaps)));
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("ParallaxVersion"), *FString::Printf(TEXT("%s"), ParallaxVersion == Parallax_Basic ? TEXT("Basic") : ParallaxVersion == Parallax_Occlusion ? TEXT("Occlusion") : ParallaxVersion == Parallax_Relief ? TEXT("Relief") : TEXT("None")));
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("GammaCorrectScreenshots"), *FString::Printf(TEXT("%s"), *GetTrueFalse(GammaCorrectScreenshots)));
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("UseAA"), *FString::Printf(TEXT("%s"), *GetTrueFalse(UseAA)));
-	//GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("UseAASmoothing"), *FString::Printf(TEXT("%s"), *GetTrueFalse(UseAASmoothing)));
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("UseTrilinear"), *FString::Printf(TEXT("%s"), *GetTrueFalse(UseTrilinear)));
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("UsePrecache"), *FString::Printf(TEXT("%s"), *GetTrueFalse(UsePrecache)));
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("AlwaysMipmap"), *FString::Printf(TEXT("%s"), *GetTrueFalse(AlwaysMipmap)));
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("ShareLists"), *FString::Printf(TEXT("%s"), *GetTrueFalse(ShareLists)));
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("NoFiltering"), *FString::Printf(TEXT("%s"), *GetTrueFalse(NoFiltering)));
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("HighDetailActors"), *FString::Printf(TEXT("%s"), *GetTrueFalse(HighDetailActors)));
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("Coronas"), *FString::Printf(TEXT("%s"), *GetTrueFalse(Coronas)));
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("ShinySurfaces"), *FString::Printf(TEXT("%s"), *GetTrueFalse(ShinySurfaces)));
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("VolumetricLighting"), *FString::Printf(TEXT("%s"), *GetTrueFalse(VolumetricLighting)));
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("SimulateMultiPass"), *FString::Printf(TEXT("%s"), *GetTrueFalse(SimulateMultiPass)));
-
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("MaxAnisotropy"), *FString::Printf(TEXT("%f"), MaxAnisotropy));
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("LODBias"), *FString::Printf(TEXT("%f"), LODBias));
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("GammaOffsetScreenshots"), *FString::Printf(TEXT("%f"), GammaOffsetScreenshots));
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("DebugLevel"), *FString::Printf(TEXT("%i"), DebugLevel));
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("NumAASamples"), *FString::Printf(TEXT("%i"), NumAASamples));
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("RefreshRate"), *FString::Printf(TEXT("%i"), RefreshRate));
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("DescFlags"), *FString::Printf(TEXT("%i"), DescFlags));
-
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("UseVSync"), *FString::Printf(TEXT("%s"), UseVSync == VS_Off ? TEXT("Off") : UseVSync == VS_On ? TEXT("On") : TEXT("Adaptive")));
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("OpenGLVersion"), *FString::Printf(TEXT("%s"), OpenGLVersion == GL_Core ? TEXT("Core") : (OpenGLVersion == GL_ES_WEBGL ? TEXT("ES_WEBGL") : TEXT("ES"))));
-
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("GammaMultiplier"), *FString::Printf(TEXT("%f"), GammaMultiplier));
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("GammaMultiplierUED"), *FString::Printf(TEXT("%f"), GammaMultiplierUED));
-
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("OneXBlending"), *FString::Printf(TEXT("%s"), *GetTrueFalse(OneXBlending)));
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("ActorXBlending"), *FString::Printf(TEXT("%s"), *GetTrueFalse(ActorXBlending)));
-
-#if UNREAL_TOURNAMENT_OLDUNREAL && !defined(__LINUX_ARM__)
-	GConfig->SetString(TEXT("XOpenGLDrv.XOpenGLRenderDevice"), TEXT("UseLightmapAtlas"), *FString::Printf(TEXT("%s"), *GetTrueFalse(UseLightmapAtlas)));
-#endif
 	unguard;
 }
 
@@ -2545,11 +3088,94 @@ void UXOpenGLRenderDevice::ShutdownAfterError()
 	unguard;
 }
 
+// stijn: How often we sweep the texture cache and how long can evictable textures live before 
+// we evict them? This is a crucial optimization for the radeonsi driver, whose performance
+// absolutely tanks when we have too many resident bindless texture handles.
+#define XOPENGL_TEXTURE_SWEEP_INTERVAL 64
+#define XOPENGL_TEXTURE_EVICT_AGE      600
+
+void UXOpenGLRenderDevice::EvictUnusedTextures()
+{
+	guard(UXOpenGLRenderDevice::EvictUnusedTextures);
+
+	// UnrealEd's viewports share one BindMap between GL contexts, each with its own frame count
+	// and TexInfo bindings. Keep it simple and never evict there. Only the number of resident bindless handles
+	// costs anything: without them, a texture that is evicted and seen again is just uploaded twice.
+	if (GIsEditor || !UsingBindlessTextures || !BindMap || (TextureCacheFrame % XOPENGL_TEXTURE_SWEEP_INTERVAL) != 0)
+		return;
+
+	const INT OldestAllowed = TextureCacheFrame - XOPENGL_TEXTURE_EVICT_AGE;
+	BindMap->RemoveIf([this, OldestAllowed](const QWORD& CacheID, FCachedTexture& Bind) -> bool
+	{
+		if (Bind.LastUsedFrame >= OldestAllowed || IsAtlasCacheID(CacheID))
+			return false;
+
+		const INT Kind = GetCacheIDKind(CacheID);
+		if (!IsEvictableCacheIDKind(Kind))
+			return false;
+
+		SetTextureHandleResidency(Bind.BindlessTexHandle, Bind.BindlessTexResident, FALSE);
+		SetTextureHandleResidency(Bind.NoSmoothBindlessTexHandle, Bind.NoSmoothBindlessTexResident, FALSE);
+		if (Bind.Sampler)
+			glDeleteSamplers(1, &Bind.Sampler);
+		if (Bind.NoSmoothSampler)
+			glDeleteSamplers(1, &Bind.NoSmoothSampler);
+		if (Bind.Id)
+			glDeleteTextures(1, &Bind.Id); // also releases the bindless handle
+
+		// Forget any TMU binding we remember for it, so a future texture can't be mistaken for it
+		for (INT i = 0; i < ARRAY_COUNT(TexInfo); i++)
+		{
+			if (TexInfo[i].CurrentCacheID == CacheID)
+			{
+				TexInfo[i].CurrentCacheID = 0;
+				TexInfo[i].BindlessTexHandle = 0;
+			}
+		}
+
+		CachedTexturesByKind[Kind]--;
+		return true;
+	});
+
+	unguard;
+}
+
+// Diagnostic: one-line summary of what's in BindMap, by kind, e.g. "Tex 412, StaticMap 0, DynamicMap 3870, Atlas 1".
+static FString DescribeCachedTextureKinds(const INT* ByKind, INT Atlas)
+{
+	FString Out;
+	auto Add = [&Out](const TCHAR* Name, INT Count)
+	{
+		if (Out.Len())
+			Out += TEXT(", ");
+		Out += FString::Printf(TEXT("%s %i"), Name, Count);
+	};
+
+	for (INT Kind = 0; Kind <= CID_MAX; Kind++)
+	{
+		if (!ByKind[Kind])
+			continue;
+		switch (Kind)
+		{
+			case CID_ShadowMap:			Add(TEXT("ShadowMap"), ByKind[Kind]); break;
+			case CID_IlluminationMap:	Add(TEXT("IllumMap"), ByKind[Kind]); break;
+			case CID_StaticMap:			Add(TEXT("StaticMap"), ByKind[Kind]); break;
+			case CID_RenderFogMap:		Add(TEXT("FogMap"), ByKind[Kind]); break;
+			case CID_DynamicMap:		Add(TEXT("DynamicMap"), ByKind[Kind]); break;
+			case CID_RenderTexture:		Add(TEXT("Tex"), ByKind[Kind]); break;
+			default:					Add(*FString::Printf(TEXT("0x%02X"), Kind), ByKind[Kind]); break;
+		}
+	}
+	if (Atlas)
+		Add(TEXT("Atlas"), Atlas);
+	return Out.Len() ? Out : FString(TEXT("none"));
+}
+
 void UXOpenGLRenderDevice::GetStats(TCHAR* Result)
 {
 	guard(UXOpenGLRenderDevice::GetStats);
 	const double msPerCycle = GSecondsPerCycle * 1000.0f;
-	FString StatsString = *FString::Printf(TEXT("XOpenGL stats:\nBind=%04.1f\nImage=%04.1f\nComplex=%04.1f\nGouraud=%04.1f\nTile Buffer/Draw=%04.1f/%04.1f\nDraw2DLine=%04.1f\nDraw3DLine=%04.1f\nDraw2DPoint=%04.1f\nPersistent buffer stalls: %i\n"),
+	FString StatsString = FString::Printf(TEXT("XOpenGL stats:\nBind=%04.1f\nImage=%04.1f\nComplex=%04.1f\nGouraud=%04.1f\nTile Buffer/Draw=%04.1f/%04.1f\nDraw2DLine=%04.1f\nDraw3DLine=%04.1f\nDraw2DPoint=%04.1f\nPersistent buffer stalls: %i\nCached textures: %i\nResident bindless handles: %i\nBindless re-uploads (this frame): %i\n"),
 		msPerCycle * Stats.BindCycles,
 		msPerCycle * Stats.ImageCycles,
 		msPerCycle * Stats.ComplexCycles,
@@ -2559,11 +3185,15 @@ void UXOpenGLRenderDevice::GetStats(TCHAR* Result)
 		msPerCycle * Stats.Draw2DLine,
 		msPerCycle * Stats.Draw3DLine,
 		msPerCycle * Stats.Draw2DPoint,
-		Stats.StallCount
+		Stats.StallCount,
+		BindMap ? BindMap->Num() : 0,
+		NumResidentTexHandles,
+		Stats.ResidentTexReuploads
 	);
+	StatsString += FString::Printf(TEXT("Cached texture kinds: %s\n"), *DescribeCachedTextureKinds(CachedTexturesByKind, CachedAtlasTextures));
 
 #if UNREAL_OLDUNREAL
-    StatsString += *FString::Printf(TEXT("NumStaticLights %i\n"),NumLights);
+    StatsString += FString::Printf(TEXT("NumStaticLights %i\n"),NumLights);
 #endif
 
 #ifndef __LINUX_ARM__
@@ -2574,28 +3204,28 @@ void UXOpenGLRenderDevice::GetStats(TCHAR* Result)
 		GLint TotalAvailableVideoMemory = 0;
 		glGetIntegerv(GL_GPU_MEMORY_INFO_TOTAL_AVAILABLE_MEMORY_NVX, &TotalAvailableVideoMemory);
 		FLOAT Percent = (FLOAT)CurrentAvailableVideoMemory / (FLOAT)TotalAvailableVideoMemory * 100.0f;
-		StatsString += *FString::Printf(TEXT("\nNVidia VRAM=%d MB\nUsed=%d MB\nUsage: %f%%"), TotalAvailableVideoMemory / 1024, (TotalAvailableVideoMemory - CurrentAvailableVideoMemory) / 1024, 100.0f - Percent);
+		StatsString += FString::Printf(TEXT("\nNVidia VRAM=%d MB\nUsed=%d MB\nUsage: %f%%"), TotalAvailableVideoMemory / 1024, (TotalAvailableVideoMemory - CurrentAvailableVideoMemory) / 1024, 100.0f - Percent);
 		glGetError();
 	}
 	if (SupportsAMDMemoryInfo)
 	{
-		GLint CurrentAvailableTextureMemory = 0;
-		glGetIntegerv(GL_TEXTURE_FREE_MEMORY_ATI, &CurrentAvailableTextureMemory);
-		GLint CurrentAvailableVBOMemory = 0;
-		glGetIntegerv(GL_VBO_FREE_MEMORY_ATI, &CurrentAvailableVBOMemory);
-		GLint CurrentAvailableRenderbufferMemory = 0;
-		glGetIntegerv(GL_RENDERBUFFER_FREE_MEMORY_ATI, &CurrentAvailableRenderbufferMemory);
-		StatsString += *FString::Printf(TEXT("\nAMD CurrentAvailableTextureMemory=%d MB\nCurrentAvailableVBOMemory=%d MB\nCurrentAvailableRenderbufferMemory=%d MB"), CurrentAvailableTextureMemory / 1024, CurrentAvailableVBOMemory / 1024, CurrentAvailableRenderbufferMemory / 1024);
+		GLint CurrentAvailableTextureMemory[4];
+		glGetIntegerv(GL_TEXTURE_FREE_MEMORY_ATI, CurrentAvailableTextureMemory);
+		GLint CurrentAvailableVBOMemory[4];
+		glGetIntegerv(GL_VBO_FREE_MEMORY_ATI, CurrentAvailableVBOMemory);
+		GLint CurrentAvailableRenderbufferMemory[4];
+		glGetIntegerv(GL_RENDERBUFFER_FREE_MEMORY_ATI, CurrentAvailableRenderbufferMemory);
+		StatsString += FString::Printf(TEXT("\nAMD CurrentAvailableTextureMemory=%d MB\nCurrentAvailableVBOMemory=%d MB\nCurrentAvailableRenderbufferMemory=%d MB"), CurrentAvailableTextureMemory[0] / 1024, CurrentAvailableVBOMemory[0] / 1024, CurrentAvailableRenderbufferMemory[0] / 1024);
 		glGetError();
 	}
 #endif
-	appSprintf(Result,*StatsString);
+	appStrcpy(Result,*StatsString);
 	unguard;
 }
 
 void UXOpenGLRenderDevice::DrawStats(FSceneNode* Frame)
 {
-	guard(UXOpenGLRenderDevice::DrawStats);
+	guard(UXOpenGLRenderDevice::DrawStats);	
 	INT CurY = 48;
 	UCanvas* Canvas = Frame->Viewport->Canvas;
 
@@ -2606,8 +3236,7 @@ void UXOpenGLRenderDevice::DrawStats(FSceneNode* Frame)
 #endif
 	Canvas->CurX = 392;
 	Canvas->CurY = CurY;
-	Canvas->WrappedPrintf(Canvas->MedFont, 0, TEXT("[XOpenGL]"));
-
+	Canvas->WrappedPrintf(Canvas->MedFont, 0, TEXT("[XOpenGL]"));	
 	Canvas->CurX = 400;
 	Canvas->CurY = (CurY += 12);
 	Canvas->WrappedPrintf(Canvas->MedFont, 0, TEXT("Cycles: %05.2f"),GSecondsPerCycle * 1000);
@@ -2649,6 +3278,18 @@ void UXOpenGLRenderDevice::DrawStats(FSceneNode* Frame)
     Canvas->CurX = 400;
 	Canvas->CurY = (CurY += 12);
 	Canvas->WrappedPrintf(Canvas->MedFont, 0, TEXT("Persistent buffer stalls = %i"), Stats.StallCount);
+	Canvas->CurX = 400;
+	Canvas->CurY = (CurY += 12);
+	Canvas->WrappedPrintf(Canvas->MedFont, 0, TEXT("Cached textures = %i"), BindMap ? BindMap->Num() : 0);
+	Canvas->CurX = 400;
+	Canvas->CurY = (CurY += 12);
+	Canvas->WrappedPrintf(Canvas->MedFont, 0, TEXT("Resident bindless handles = %i"), NumResidentTexHandles);
+	Canvas->CurX = 400;
+	Canvas->CurY = (CurY += 12);
+	Canvas->WrappedPrintf(Canvas->MedFont, 0, TEXT("Bindless re-uploads (this frame) = %i"), Stats.ResidentTexReuploads);
+	Canvas->CurX = 400;
+	Canvas->CurY = (CurY += 12);
+	Canvas->WrappedPrintf(Canvas->MedFont, 0, TEXT("Kinds: %s"), *DescribeCachedTextureKinds(CachedTexturesByKind, CachedAtlasTextures));
 
 #ifndef __LINUX_ARM__
 	if (SupportsNVIDIAMemoryInfo)
@@ -2665,15 +3306,15 @@ void UXOpenGLRenderDevice::DrawStats(FSceneNode* Frame)
 	}
 	if (SupportsAMDMemoryInfo)
 	{
-		GLint CurrentAvailableTextureMemory = 0;
-		glGetIntegerv(GL_TEXTURE_FREE_MEMORY_ATI, &CurrentAvailableTextureMemory);
-		GLint CurrentAvailableVBOMemory = 0;
-		glGetIntegerv(GL_VBO_FREE_MEMORY_ATI, &CurrentAvailableVBOMemory);
-		GLint CurrentAvailableRenderbufferMemory = 0;
-		glGetIntegerv(GL_RENDERBUFFER_FREE_MEMORY_ATI, &CurrentAvailableRenderbufferMemory);
+		GLint CurrentAvailableTextureMemory[4];
+		glGetIntegerv(GL_TEXTURE_FREE_MEMORY_ATI, CurrentAvailableTextureMemory);
+		GLint CurrentAvailableVBOMemory[4];
+		glGetIntegerv(GL_VBO_FREE_MEMORY_ATI, CurrentAvailableVBOMemory);
+		GLint CurrentAvailableRenderbufferMemory[4];
+		glGetIntegerv(GL_RENDERBUFFER_FREE_MEMORY_ATI, CurrentAvailableRenderbufferMemory);
 		Canvas->CurX = 400;
 		Canvas->CurY = (CurY += 12);
-		Canvas->WrappedPrintf(Canvas->MedFont, 0, TEXT("AMD CurrentAvailableTextureMemory (%d MB) CurrentAvailableVBOMemory (%d MB) CurrentAvailableRenderbufferMemory (%d MB)"), CurrentAvailableTextureMemory / 1024, CurrentAvailableVBOMemory / 1024, CurrentAvailableRenderbufferMemory / 1024);
+		Canvas->WrappedPrintf(Canvas->MedFont, 0, TEXT("AMD CurrentAvailableTextureMemory (%d MB) CurrentAvailableVBOMemory (%d MB) CurrentAvailableRenderbufferMemory (%d MB)"), CurrentAvailableTextureMemory[0] / 1024, CurrentAvailableVBOMemory[0] / 1024, CurrentAvailableRenderbufferMemory[0] / 1024);
 		glGetError();
 	}
 #endif
@@ -2690,6 +3331,15 @@ TArray<HGLRC>		UXOpenGLRenderDevice::AllContexts;
 PFNWGLCHOOSEPIXELFORMATARBPROC UXOpenGLRenderDevice::wglChoosePixelFormatARB = nullptr;
 PFNWGLCREATECONTEXTATTRIBSARBPROC UXOpenGLRenderDevice::wglCreateContextAttribsARB = nullptr;
 PFNWGLGETEXTENSIONSSTRINGARBPROC UXOpenGLRenderDevice::wglGetExtensionsStringARB = nullptr;
+# if !OLDUNREAL_WINXP
+PFNWGLDXOPENDEVICENVPROC UXOpenGLRenderDevice::wglDXOpenDeviceNV = nullptr;
+PFNWGLDXCLOSEDEVICENVPROC UXOpenGLRenderDevice::wglDXCloseDeviceNV = nullptr;
+PFNWGLDXREGISTEROBJECTNVPROC UXOpenGLRenderDevice::wglDXRegisterObjectNV = nullptr;
+PFNWGLDXUNREGISTEROBJECTNVPROC UXOpenGLRenderDevice::wglDXUnregisterObjectNV = nullptr;
+PFNWGLDXLOCKOBJECTSNVPROC UXOpenGLRenderDevice::wglDXLockObjectsNV = nullptr;
+PFNWGLDXUNLOCKOBJECTSNVPROC UXOpenGLRenderDevice::wglDXUnlockObjectsNV = nullptr;
+UBOOL UXOpenGLRenderDevice::SUPPORTS_WGL_NV_DX_interop = 0;
+# endif
 #endif
 INT	  UXOpenGLRenderDevice::LogLevel = 0;
 DWORD UXOpenGLRenderDevice::ComposeSize = 0;
