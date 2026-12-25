@@ -67,7 +67,7 @@ The branch adds:
   started with the device, so a driver that compiles on its own threads (a browser's too) has them ready when they
   are drawn. Flags no compiled feature reads (`PF_Translucent` without distance fog, `PF_Unlit` without bump maps)
   make no variant of their own. The variants work the same on every profile.
-* **The shader cache works**: the programs of the last run (`UseShaderCache`) are kept for this one, get their
+* **Shader cache**: the programs of the last run (`UseShaderCache`) are kept for this one, get their
   uniform blocks and samplers bound, and are discarded when a setting that is written into the shader source changes
   (`DetailMax`, `ParallaxVersion`). OpenGL Core only, and not on the v400-family engines, which leave it to the GL
   driver's own cache.
@@ -88,7 +88,6 @@ The branch adds:
   (UseBicubicLightmaps=...)`.
 * **Light and fog maps clamp to their edge**: the clamp is a parameter of their sampler objects, since a draw's
   bound sampler (or the bindless handle made with it) takes the place of the texture's own wrap state.
-* **Screenshots with antialiasing**: with `UseAA`, `ReadPixels` reads the resolved framebuffer.
 * **Screenshots as the screen shows them**: `GammaCorrectScreenshots` is False by default, since the driver sets no
   display gamma ramp for its screenshot ramp to stand in for. Without the ramp `ReadPixels` gives the frame it reads
   from the render framebuffer the post-process pass's gamma curve, so a shot is the picture on the screen.
