@@ -728,25 +728,31 @@ void UXOpenGLRenderDevice::RecompileShaders()
 {
 	// Complex_Prog/Gouraud_Prog may be holding pooled specialization batches whose
 	// CompiledShader* pointers are about to be invalidated by ClearSpecializationCache() below
-	// (called from RecompileShader on a relevant config change) -- drain them first, or a
+	// (on a relevant config change) -- drain them first, or a
 	// pending batch could dereference a freed CompiledShader the next time it flushes.
 	FlushBatchedPrograms();
 
 	ShaderCompilationOptions Options;
 	Options.SetOptionsForRendererConfig(this);
+
+	// Everything is started before anything is waited for: a driver with compiler threads builds it all at once
 	for (const auto Shader : Shaders)
 	{
 		if (!Shader)
 			continue;
 
 		Shader->MapBuffers();
-		Shader->RecompileShader(Options);
+		if (Shader->NeedsRecompile(Options))
+			Shader->ClearSpecializationCache();
+		if (!Shader->CurrentSpecialization)
+			Shader->StartSpecialization(Options);
 	}
-
-	// After every shader has the specialization it starts with, so none of these delays one we need now
 	for (const auto Shader : Shaders)
 		if (Shader)
 			Shader->StartCommonSpecializations(Options);
+	for (const auto Shader : Shaders)
+		if (Shader && !Shader->CurrentSpecialization)
+			Shader->SelectSpecialization(Options);
 }
 
 //
@@ -764,6 +770,23 @@ void UXOpenGLRenderDevice::RecompileShaders()
 // is calendar-day granularity, so two builds on the same day would otherwise share a cache key
 // even if the layout changed between them.
 static const INT ShaderCacheLayoutVersion = 2;
+
+// Bytes with their number in front. The engines' own FString and TArray serializers write the number as a compact index
+// or not, by a flag of the archive that a v400 file reader sets and its writer does not.
+static void SerializeCacheBytes(FArchive& Ar, TArray<BYTE>& Bytes)
+{
+	INT Num = Bytes.Num();
+	Ar << Num;
+	if (Ar.IsLoading())
+	{
+		Bytes.Empty();
+		if (Num <= 0 || Num > Ar.TotalSize() - Ar.Tell())
+			return;
+		Bytes.Add(Num);
+	}
+	if (Num > 0)
+		Ar.Serialize(&Bytes(0), Num);
+}
 
 FString UXOpenGLRenderDevice::GetShaderCacheKey() const
 {
@@ -792,8 +815,12 @@ UBOOL UXOpenGLRenderDevice::SaveShaderCache()
 	if (!Ar)
 		return FALSE;
 
-	FString Key = GetShaderCacheKey();
-	*Ar << Key;
+	const FString Key = GetShaderCacheKey();
+	TArray<BYTE> KeyBytes;
+	KeyBytes.Add(Key.Len());
+	for (INT i = 0; i < Key.Len(); ++i)
+		KeyBytes(i) = static_cast<BYTE>((*Key)[i]);
+	SerializeCacheBytes(*Ar, KeyBytes);
 
 	INT NumEntries = 0;
 	for (const auto Shader : Shaders)
@@ -826,7 +853,8 @@ UBOOL UXOpenGLRenderDevice::SaveShaderCache()
 			DWORD OptionsMask = It.Key();
 			INT SavedBinaryFormat = static_cast<INT>(BinaryFormat);
 
-			*Ar << SavedProgIndex << OptionsMask << SavedBinaryFormat << Binary;
+			*Ar << SavedProgIndex << OptionsMask << SavedBinaryFormat;
+			SerializeCacheBytes(*Ar, Binary);
 		}
 	}
 
@@ -849,13 +877,16 @@ UBOOL UXOpenGLRenderDevice::LoadShaderCache()
 	if (!Ar)
 		return FALSE;
 
-	FString Key;
-	*Ar << Key;
+	TArray<BYTE> KeyBytes;
+	SerializeCacheBytes(*Ar, KeyBytes);
 
-	const FString ExpectedKey = GetShaderCacheKey();
-	if (Key != ExpectedKey)
+	const FString Key = GetShaderCacheKey();
+	bool Matches = KeyBytes.Num() == Key.Len();
+	for (INT i = 0; Matches && i < Key.Len(); ++i)
+		Matches = KeyBytes(i) == static_cast<BYTE>((*Key)[i]);
+	if (!Matches)
 	{
-		debugf(NAME_Init, TEXT("XOpenGL: The shader cache is for \"%s\" - expected: \"%s\". Discarding it."), *Key, *ExpectedKey);
+		debugf(NAME_Init, TEXT("XOpenGL: The shader cache is not for \"%s\". Discarding it."), *Key);
 		delete Ar;
 		return FALSE;
 	}
@@ -864,14 +895,15 @@ UBOOL UXOpenGLRenderDevice::LoadShaderCache()
 	*Ar << NumEntries;
 
 	INT NumLoaded = 0;
-	for (INT n = 0; n < NumEntries; ++n)
+	for (INT n = 0; n < NumEntries && Ar->Tell() < Ar->TotalSize(); ++n)
 	{
 		INT ProgIndex = 0;
 		DWORD OptionsMask = 0;
 		INT SavedBinaryFormat = 0;
 		TArray<BYTE> Binary;
 
-		*Ar << ProgIndex << OptionsMask << SavedBinaryFormat << Binary;
+		*Ar << ProgIndex << OptionsMask << SavedBinaryFormat;
+		SerializeCacheBytes(*Ar, Binary);
 
 		if (ProgIndex < 0 || ProgIndex >= Max_Prog || !Shaders[ProgIndex] || Binary.Num() == 0)
 			continue;
@@ -938,22 +970,14 @@ void UXOpenGLRenderDevice::ShaderProgram::UseShader()
 	RenDev->UseProgram(CurrentSpecialization->ShaderProgramObject);
 }
 
-void UXOpenGLRenderDevice::ShaderProgram::RecompileShader(ShaderCompilationOptions Options)
+// Whether the renderer config changed for this shader: every specialization we've cached so far (they were all
+// built against the old config) is then stale, so RecompileShaders throws the whole cache away and lets per-draw-call
+// specialization requests lazily rebuild whatever they actually need under the new config. A new shader has no
+// current specialization and in its cache only what LoadShaderCache gave it, which stays.
+bool UXOpenGLRenderDevice::ShaderProgram::NeedsRecompile(ShaderCompilationOptions Options)
 {
-	if (CurrentSpecialization &&
-		(CurrentSpecialization->Options & RelevantSpecializationOptions) == (Options & RelevantSpecializationOptions))
-	{
-		// No relevant options changed - skip recompilation
-		return;
-	}
-
-	// Renderer config changed: every specialization we've cached so far (they were all
-	// built against the old config) is now stale, so throw the whole cache away and let per-draw-call
-	// specialization requests lazily rebuild whatever they actually need under the new config.
-	// Without a current specialization the shader is new and holds only what LoadShaderCache gave it.
-	if (CurrentSpecialization)
-		ClearSpecializationCache();
-	SelectSpecialization(Options);
+	return CurrentSpecialization &&
+		!((CurrentSpecialization->Options & RelevantSpecializationOptions) == (Options & RelevantSpecializationOptions));
 }
 
 UXOpenGLRenderDevice::CompiledShader* UXOpenGLRenderDevice::ShaderProgram::GetOrBuildSpecialization(ShaderCompilationOptions Options)

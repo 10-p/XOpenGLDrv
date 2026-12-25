@@ -1796,8 +1796,8 @@ class UXOpenGLRenderDevice : public URenderDevice
 		// Switches to the specified shader, possibly creating/compiling it on-the-fly
 		virtual void UseShader();
 
-		// Recompile/respecialize the shader after the renderer options change
-		void RecompileShader(ShaderCompilationOptions Options);
+		// Whether @Options change something this shader is built with
+		bool NeedsRecompile(ShaderCompilationOptions Options);
 
 		// Makes the specialization matching @Options current, compiling and caching it first if we
 		// haven't built it before. Returns true if this actually changed the active specialization

@@ -113,6 +113,19 @@ void UXOpenGLRenderDevice::CheckExtensions()
         }
     }
 
+#if SDLBUILD && !defined(__EMSCRIPTEN__)
+	// Lets the driver build the shaders on as many threads as it likes; a browser does so on its own.
+	if (GLExtensionSupported(TEXT("GL_KHR_parallel_shader_compile")) || GLExtensionSupported(TEXT("GL_ARB_parallel_shader_compile")))
+	{
+		typedef void (APIENTRYP PFNMAXSHADERCOMPILERTHREADS)(GLuint Count);
+		auto MaxShaderCompilerThreads = (PFNMAXSHADERCOMPILERTHREADS)SDL_GL_GetProcAddress("glMaxShaderCompilerThreadsKHR");
+		if (!MaxShaderCompilerThreads)
+			MaxShaderCompilerThreads = (PFNMAXSHADERCOMPILERTHREADS)SDL_GL_GetProcAddress("glMaxShaderCompilerThreadsARB");
+		if (MaxShaderCompilerThreads)
+			MaxShaderCompilerThreads(0xFFFFFFFFu);
+	}
+#endif
+
     if (UseBufferInvalidation)
     {
         if (GLExtensionSupported(TEXT("GL_ARB_invalidate_subdata")))

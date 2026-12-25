@@ -229,6 +229,7 @@ void UXOpenGLRenderDevice::StaticConstructor()
 	new(GetClass(), TEXT("UseBindlessTextures"), RF_Public)UBoolProperty(CPP_PROPERTY(UseBindlessTextures), TEXT("Options"), CPF_Config);
 	new(GetClass(), TEXT("UseShaderDrawParameters"), RF_Public)UBoolProperty(CPP_PROPERTY(UseShaderDrawParameters), TEXT("Options"), CPF_Config);
 	new(GetClass(), TEXT("UseIndirectDraw"), RF_Public)UBoolProperty(CPP_PROPERTY(UseIndirectDraw), TEXT("Options"), CPF_Config);
+	new(GetClass(), TEXT("UseShaderCache"), RF_Public)UBoolProperty(CPP_PROPERTY(UseShaderCache), TEXT("Options"), CPF_Config);
 #if XOPENGL_DXGI
 	new(GetClass(), TEXT("ReduceMouseLag"), RF_Public)UBoolProperty(CPP_PROPERTY(ReduceMouseLag), TEXT("Options"), CPF_Config);
 #endif
@@ -249,7 +250,6 @@ void UXOpenGLRenderDevice::StaticConstructor()
 	new(GetClass(), TEXT("NoDrawTile"), RF_Public)UBoolProperty(CPP_PROPERTY(NoDrawTile), TEXT("Options"), CPF_Config);
 	new(GetClass(), TEXT("NoDrawSimple"), RF_Public)UBoolProperty(CPP_PROPERTY(NoDrawSimple), TEXT("Options"), CPF_Config);
 #endif
-	new(GetClass(), TEXT("UseShaderCache"), RF_Public)UBoolProperty(CPP_PROPERTY(UseShaderCache), TEXT("Options"), CPF_Config);
 	new(GetClass(), TEXT("UseBufferInvalidation"), RF_Public)UBoolProperty(CPP_PROPERTY(UseBufferInvalidation), TEXT("Options"), CPF_Config);
 
 #if UNREAL_TOURNAMENT_OLDUNREAL && !defined(__LINUX_ARM__)
@@ -678,6 +678,7 @@ UBOOL UXOpenGLRenderDevice::Init(UViewport* InViewport, INT NewX, INT NewY, INT 
 	UsingPersistentBuffers = false;
 	UsingShaderDrawParameters = false;
 	UsingIndirectDraw = false;
+	UseShaderCache = false; // the drivers keep a cache of their own
 #endif
 
 	// Core 4.5 contexts give us glNamedBuffer(Sub)Data. Many drivers hand out their highest core
@@ -2967,7 +2968,13 @@ void UXOpenGLRenderDevice::Exit()
 	// stomp on whatever context was last active...
 	MakeCurrent();
 
-	if (GIsRequestingExit)
+#if SDLBUILD
+	// At the end of the process the window may be gone already, and the context with it
+	const bool HaveContext = XOpenGLGetCurrentContext() == glContext;
+#else
+	const bool HaveContext = true;
+#endif
+	if (GIsRequestingExit && HaveContext)
 		SaveShaderCache();
 
 	if (CleanUp)
