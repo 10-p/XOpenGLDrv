@@ -1010,6 +1010,19 @@ void UXOpenGLRenderDevice::ShaderProgram::StartSpecialization(ShaderCompilationO
 	SpecializationCache.Set(Options.GetMask(), NewSpecialization);
 }
 
+void UXOpenGLRenderDevice::ShaderProgram::StartSpecializations(ShaderCompilationOptions Options, const DWORD* PerDrawOptions, INT Count)
+{
+	for (INT i = 0; i < Count; ++i)
+	{
+		// A detail texture is no layer with DetailTextures off
+		if ((PerDrawOptions[i] & ShaderCompilationOptions::OPT_HasDetailTexture) && !Options.HasOption(ShaderCompilationOptions::OPT_DetailTextures))
+			continue;
+		ShaderCompilationOptions Specialization = Options;
+		Specialization.SetOption(PerDrawOptions[i]);
+		StartSpecialization(Specialization);
+	}
+}
+
 void UXOpenGLRenderDevice::ShaderProgram::FinishSpecialization(CompiledShader* Specialization)
 {
 	const bool Built = FinishShaderProgram(Specialization);

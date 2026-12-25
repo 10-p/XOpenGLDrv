@@ -69,7 +69,8 @@ The branch adds:
   make no variant of their own. The variants work the same on every profile.
 * **The shader cache works**: the programs of the last run (`UseShaderCache`) are kept for this one, get their
   uniform blocks and samplers bound, and are discarded when a setting that is written into the shader source changes
-  (`DetailMax`, `ParallaxVersion`). OpenGL Core only; the ES profiles leave it to the driver or the browser.
+  (`DetailMax`, `ParallaxVersion`). OpenGL Core only, and not on the v400-family engines, which leave it to the GL
+  driver's own cache.
 * **Whole-buffer batches on ES**: on an OpenGL ES context (not on the web) each batch fills the vertex and
   parameter buffers whole and rotates them after the flush, as the macOS and ARM Linux builds do. WebGL refuses a
   draw whose uniform buffer is smaller than its block, so the web build keeps the partial updates.
@@ -148,7 +149,8 @@ section in the game ini. The following settings are currently available:
   different instances of XOpenGL to share texture resources. This leads to lower
   overall resource consumption in Unreal Editor, but has no effect in-game.
 
-* UseShaderCache [Default: True, Type: Boolean]: If set to true, XOpenGL saves the
+* UseShaderCache [Default: True, Type: Boolean, Supported Games: Unreal 227, Unreal
+  Tournament 469]: If set to true, XOpenGL saves the
   shader programs it built to XOpenGLShaderCache.dat when the game exits, and
   loads them at the next start instead of building them again. The file is
   discarded when the GPU, its driver, XOpenGL, or a setting the shaders depend on

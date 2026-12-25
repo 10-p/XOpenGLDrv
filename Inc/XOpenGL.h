@@ -1837,6 +1837,9 @@ class UXOpenGLRenderDevice : public URenderDevice
 		// Starts building the specialization matching @Options unless we have it
 		void StartSpecialization(ShaderCompilationOptions Options);
 
+		// The same for @Count sets of per-draw options on top of the renderer-config @Options
+		void StartSpecializations(ShaderCompilationOptions Options, const DWORD* PerDrawOptions, INT Count);
+
 		// Whether a build without an error is logged: the one a shader starts with, as the device information is
 		inline bool LogBuild() const { return RenDev->LogDeviceInfo() && (!CurrentSpecialization || RenDev->LogEveryShader()); }
 
@@ -2758,7 +2761,8 @@ class UXOpenGLRenderDevice : public URenderDevice
 	{
 	public:
 		DrawTileCoreProgram(const TCHAR* Name, UXOpenGLRenderDevice* RenDev);
-		void CreateInputLayout();	
+		void CreateInputLayout();
+		void StartCommonSpecializations(ShaderCompilationOptions Options);	
 		void ActivateShader();
 		void DeactivateShader();
 
@@ -2775,6 +2779,7 @@ class UXOpenGLRenderDevice : public URenderDevice
 	public:
 		DrawTileESProgram(const TCHAR* Name, UXOpenGLRenderDevice* RenDev);
 		void CreateInputLayout();
+		void StartCommonSpecializations(ShaderCompilationOptions Options);
 		void ActivateShader();
 		void DeactivateShader();
 

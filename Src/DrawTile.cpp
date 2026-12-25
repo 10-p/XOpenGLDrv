@@ -332,6 +332,18 @@ UXOpenGLRenderDevice::DrawTileCoreProgram::DrawTileCoreProgram(const TCHAR* Name
 		ShaderCompilationOptions::OPT_GeometryShaders;
 }
 
+static const DWORD CommonTiles[] = { UXOpenGLRenderDevice::ShaderCompilationOptions::OPT_IsMasked };
+
+void UXOpenGLRenderDevice::DrawTileCoreProgram::StartCommonSpecializations(ShaderCompilationOptions Options)
+{
+	StartSpecializations(Options, CommonTiles, ARRAY_COUNT(CommonTiles));
+}
+
+void UXOpenGLRenderDevice::DrawTileESProgram::StartCommonSpecializations(ShaderCompilationOptions Options)
+{
+	StartSpecializations(Options, CommonTiles, ARRAY_COUNT(CommonTiles));
+}
+
 void UXOpenGLRenderDevice::DrawTileCoreProgram::CreateInputLayout()
 {
 	for (INT i = 0; i < 5; ++i)

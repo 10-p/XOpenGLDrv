@@ -742,18 +742,18 @@ UXOpenGLRenderDevice::DrawGouraudProgram::DrawGouraudProgram(const TCHAR* Name, 
 
 void UXOpenGLRenderDevice::DrawGouraudProgram::StartCommonSpecializations(ShaderCompilationOptions Options)
 {
-	const DWORD Common[] =
+	using OPT = ShaderCompilationOptions;
+	static const DWORD Common[] =
 	{
-		ShaderCompilationOptions::OPT_IsMasked,
-		ShaderCompilationOptions::OPT_IsModulated,
-		ShaderCompilationOptions::OPT_IsRenderFog,
+		OPT::OPT_IsMasked,
+		OPT::OPT_IsModulated,
+#if XOGL_HP2
+		OPT::OPT_IsAlphaBlended,
+#else
+		OPT::OPT_IsRenderFog,
+#endif
 	};
-	for (const DWORD PerDraw : Common)
-	{
-		ShaderCompilationOptions Specialization = Options;
-		Specialization.SetOption(PerDraw);
-		StartSpecialization(Specialization);
-	}
+	StartSpecializations(Options, Common, ARRAY_COUNT(Common));
 }
 
 // Builds two VAOs against the same underlying VertBuffer VBO:

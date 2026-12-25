@@ -448,27 +448,30 @@ UXOpenGLRenderDevice::DrawComplexProgram::DrawComplexProgram(const TCHAR* Name, 
 		ShaderCompilationOptions::OPT_BicubicLightMaps;
 }
 
-// A map's surfaces are lit or not, fogged or not, masked or not and have a detail texture or not
+// What the surfaces of the retail maps ask for (counted with -UFRONTLOG over all of them). None has a macro texture.
 void UXOpenGLRenderDevice::DrawComplexProgram::StartCommonSpecializations(ShaderCompilationOptions Options)
 {
-	const DWORD Detail = Options.HasOption(ShaderCompilationOptions::OPT_DetailTextures) ? ShaderCompilationOptions::OPT_HasDetailTexture : 0;
-	const DWORD Common[] =
+	using OPT = ShaderCompilationOptions;
+	static const DWORD Common[] =
 	{
-		ShaderCompilationOptions::OPT_HasLightMap,
-		ShaderCompilationOptions::OPT_HasLightMap | Detail,
-		ShaderCompilationOptions::OPT_HasLightMap | ShaderCompilationOptions::OPT_HasFogMap,
-		ShaderCompilationOptions::OPT_HasLightMap | ShaderCompilationOptions::OPT_HasFogMap | Detail,
-		ShaderCompilationOptions::OPT_HasLightMap | ShaderCompilationOptions::OPT_IsMasked,
-		ShaderCompilationOptions::OPT_IsMasked,
-		ShaderCompilationOptions::OPT_IsModulated,
-		Detail,
+		OPT::OPT_HasLightMap,
+		OPT::OPT_HasLightMap | OPT::OPT_IsMasked,
+		OPT::OPT_IsMasked,
+#if XOGL_HP2
+		OPT::OPT_HasLightMap | OPT::OPT_IsAlphaBlended, // Lumos surfaces
+#else
+		OPT::OPT_HasLightMap | OPT::OPT_HasFogMap,
+		OPT::OPT_HasLightMap | OPT::OPT_HasFogMap | OPT::OPT_IsMasked,
+		OPT::OPT_IsModulated,
+		OPT::OPT_IsModulated | OPT::OPT_IsMasked,
+		OPT::OPT_IsModulated | OPT::OPT_IsMasked | OPT::OPT_HasLightMap,
+		OPT::OPT_HasDetailTexture,
+		OPT::OPT_HasDetailTexture | OPT::OPT_HasLightMap,
+		OPT::OPT_HasDetailTexture | OPT::OPT_HasLightMap | OPT::OPT_IsMasked,
+		OPT::OPT_HasDetailTexture | OPT::OPT_HasLightMap | OPT::OPT_HasFogMap,
+#endif
 	};
-	for (const DWORD PerDraw : Common)
-	{
-		ShaderCompilationOptions Specialization = Options;
-		Specialization.SetOption(PerDraw);
-		StartSpecialization(Specialization);
-	}
+	StartSpecializations(Options, Common, ARRAY_COUNT(Common));
 }
 
 void UXOpenGLRenderDevice::DrawComplexProgram::CreateInputLayout()
