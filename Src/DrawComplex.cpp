@@ -126,7 +126,7 @@ void UXOpenGLRenderDevice::DrawComplexSurface(FSceneNode* Frame, FSurfaceInfo& S
 		(Surface.DetailTexture ? ShaderCompilationOptions::OPT_HasDetailTexture : 0) |
 		(Surface.MacroTexture ? ShaderCompilationOptions::OPT_HasMacroTexture : 0) |
 		(HasBumpMapPtr ? ShaderCompilationOptions::OPT_HasBumpMap : 0)
-#if ENGINE_VERSION==227
+#if XOGL_HAS_ENVIRONMENT_MAPS
 		| (Surface.EnvironmentMap ? ShaderCompilationOptions::OPT_HasEnvironmentMap : 0)
 		| (Surface.HeightMap ? ShaderCompilationOptions::OPT_HasHeightMap : 0)
 #endif
@@ -156,7 +156,7 @@ void UXOpenGLRenderDevice::DrawComplexSurface(FSceneNode* Frame, FSurfaceInfo& S
 			RequiredOptions.SetOption(ShaderCompilationOptions::OPT_HasMacroTexture);
 		if (HasBumpMap && RendererConfigOptions.HasOption(ShaderCompilationOptions::OPT_BumpMaps))
 			RequiredOptions.SetOption(ShaderCompilationOptions::OPT_HasBumpMap);
-#if ENGINE_VERSION==227
+#if XOGL_HAS_ENVIRONMENT_MAPS
 		if (Surface.EnvironmentMap && EnvironmentMaps)
 			RequiredOptions.SetOption(ShaderCompilationOptions::OPT_HasEnvironmentMap);
 		if (Surface.HeightMap && ParallaxVersion != Parallax_Disabled)
@@ -273,6 +273,12 @@ void UXOpenGLRenderDevice::DrawComplexSurface(FSceneNode* Frame, FSurfaceInfo& S
 #endif
 	if (!Surface.Texture->Texture)
 		DrawCallParams->DiffuseInfo = glm::vec4(1.f, 0.f, 0.f, 1.f);
+#ifdef XOGL_UV_MATRIX
+	DrawCallParams->DiffuseMatrix = glm::vec4(1.f, 0.f, 0.f, 1.f);
+	DrawCallParams->DiffuseOffset = glm::vec4(0.f);
+	if (XOGL_UV_TRANSFORMED(*Surface.Texture))
+		XOGL_UV_MATRIX(*Surface.Texture, DrawCallParams->DiffuseMatrix, DrawCallParams->DiffuseOffset);
+#endif
 #if XOGL_HP2
 	// Lumos opacity rides on the diffuse alpha factor: the complex fragment shader multiplies Color.a by
 	// DiffuseInfo.z and forces the lightmap alpha to 1. The fallback DiffuseInfo above has z = 0, hence
@@ -305,7 +311,7 @@ void UXOpenGLRenderDevice::DrawComplexSurface(FSceneNode* Frame, FSurfaceInfo& S
 #if ENGINE_VERSION==227
 	if (Surface.BumpMap && BumpMaps)
 	{
-		Shader->BumpMapInfo = Surface.BumpMap;
+		FTextureInfo& BumpMapInfo = *Surface.BumpMap;
 #else
 	if (BumpMaps && Surface.Texture && Surface.Texture->Texture && Surface.Texture->Texture->BumpMap)
 	{
@@ -314,13 +320,14 @@ void UXOpenGLRenderDevice::DrawComplexSurface(FSceneNode* Frame, FSurfaceInfo& S
 # else
 		Surface.Texture->Texture->BumpMap->Lock(Shader->BumpMapInfo, FTime(), 0, this);
 # endif
+		FTextureInfo& BumpMapInfo = FTEXTURE_GET(Shader->BumpMapInfo);
 #endif
 		// This handle write is unconditional (runs whenever a real bump map is present, in every
 		// engine version), but DrawComplexParameters::BumpMapInfo only exists under
-		// #if UNREAL_OLDUNREAL -- pass nullptr for the TextureInfo arg otherwise (SetTextureHelper
+		// #if XOGL_HAS_SURFACE_LAYERS -- pass nullptr for the TextureInfo arg otherwise (SetTextureHelper
 		// already treats a null TextureInfo pointer as "skip", same pattern LightMap/FogMap use).
-		SetTextureHelper(this, BumpMapIndex, FTEXTURE_GET(Shader->BumpMapInfo), PF_None, DrawFlags, ShaderDrawFlags::DF_BumpMap, 0.0, nullptr,
-#if UNREAL_OLDUNREAL
+		SetTextureHelper(this, BumpMapIndex, BumpMapInfo, PF_None, DrawFlags, ShaderDrawFlags::DF_BumpMap, 0.0, nullptr,
+#if XOGL_HAS_SURFACE_LAYERS
 			&DrawCallParams->BumpMapInfo,
 #else
 			nullptr,
@@ -328,7 +335,7 @@ void UXOpenGLRenderDevice::DrawComplexSurface(FSceneNode* Frame, FSurfaceInfo& S
 			DrawCallParams->TexHandles);
 	}
 
-#if ENGINE_VERSION==227
+#if XOGL_HAS_ENVIRONMENT_MAPS
 	if (Surface.EnvironmentMap && EnvironmentMaps)
 		SetTextureHelper(this, EnvironmentMapIndex, *Surface.EnvironmentMap, PF_None, DrawFlags, ShaderDrawFlags::DF_EnvironmentMap, 0.0, &DrawCallParams->EnviroMapUV, nullptr, DrawCallParams->TexHandles);
 
@@ -412,7 +419,7 @@ void UXOpenGLRenderDevice::DrawComplexSurface(FSceneNode* Frame, FSurfaceInfo& S
 	unguard;
 }
 
-#if ENGINE_VERSION==227
+#if UNREAL_OLDUNREAL
 //Draw everything after one pass. This function is called after each internal rendering pass, everything has to be properly indexed before drawing. Used for DrawComplexSurface.
 void UXOpenGLRenderDevice::DrawPass(FSceneNode* Frame, INT Pass) {}
 #endif

@@ -25,7 +25,9 @@ One branch, `ufront`, serves every engine: Unreal Tournament v400 (`ENGINE_VERSI
 v436 branch), Unreal 226 (engine-unreal1's `feat/v226-compat`, v400's source with v226's classes) and Harry Potter
 and the Chamber of Secrets (UE1 build 433; engine-hp2 and its retail branch). `XOGL_UE1_V400` (400 or 226) gates
 v400's Core and render interface, `XOGL_UE1_V4XX` (those and 433) every UE1 v4xx adaptation and `XOGL_HP2` the 433
-interface; code one engine does not use compiles out.
+interface; code one engine does not use compiles out. An engine's build can say more than its version does
+(`Inc/XOpenGLDrv.h`): it sets the gates itself (`XOGL_UE1_V400` and the `XOGL_HAS_*` ones), names a header of its own
+(`XOGL_ENGINE_HEADER`) and adds methods to the render device (`XOGL_ENGINE_METHODS`) that it defines in its own source.
 
 The branch adds:
 
@@ -72,6 +74,9 @@ The branch adds:
   uniform blocks and samplers bound, and are discarded when a setting that is written into the shader source changes
   (`DetailMax`, `ParallaxVersion`). OpenGL Core only, and not on the v400-family engines, which leave it to the GL
   driver's own cache.
+* **Changed texture coordinates**: what a texture's modifier does to the coordinates is applied to the vertices the
+  driver writes, never to the engine's own (`XOGL_TRANSFORM_TEXELS`, `XOGL_TRANSFORM_UV`); an engine that gives it as a
+  matrix (`XOGL_UV_MATRIX`) has it on BSP surfaces too, in the vertex shader.
 * **Whole-buffer batches on ES**: on an OpenGL ES context (not on the web) each batch fills the vertex and
   parameter buffers whole and rotates them after the flush, as the macOS and ARM Linux builds do. WebGL refuses a
   draw whose uniform buffer is smaller than its block, so the web build keeps the partial updates.

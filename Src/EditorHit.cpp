@@ -150,7 +150,7 @@ void UXOpenGLRenderDevice::UnlockHit(UBOOL Blit)
 		{
 			Compose = (BYTE*)appRealloc(Compose, MinComposeSize, TEXT("Compose"));
 			if (!Compose)
-	#if ENGINE_VERSION==227
+	#if UNREAL_OLDUNREAL
 				appErrorf(*LocalizeError(TEXT("ComposeAlloc")), MinComposeSize);
 	#else
 				appErrorf(LocalizeError(TEXT("ComposeAlloc")), MinComposeSize);

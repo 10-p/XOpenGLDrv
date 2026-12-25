@@ -28,7 +28,7 @@ const UXOpenGLRenderDevice::ShaderProgram::DrawCallParameterInfo UXOpenGLRenderD
 #endif
 	{"vec4", "DiffuseInfo", 0},
 	{"vec4", "MacroInfo", 0},
-#if UNREAL_OLDUNREAL
+#if XOGL_HAS_SURFACE_LAYERS
 	{"vec4", "BumpMapInfo", 0},
 #endif
 #if ENGINE_VERSION==227
@@ -38,6 +38,10 @@ const UXOpenGLRenderDevice::ShaderProgram::DrawCallParameterInfo UXOpenGLRenderD
 	{"vec4", "YAxis", 0},
 	{"vec4", "ZAxis", 0},
 	{"vec4", "DrawColor", 0},
+#ifdef XOGL_UV_MATRIX
+	{"vec4", "DiffuseMatrix", 0},
+	{"vec4", "DiffuseOffset", 0},
+#endif
 #if ENGINE_VERSION==227
     {"uvec4", "TexHandles", 4},
 #else
@@ -117,6 +121,10 @@ void main(void)
   vec2 TexMapMult = GetDiffuseUV(DrawID).xy;
   vec2 TexMapPan = GetDiffuseUV(DrawID).zw;
   vTexCoords = (MapDot - TexMapPan) * TexMapMult;
+#if HAS_UV_MATRIX
+  vec4 UVRows = GetDiffuseMatrix(DrawID);
+  vTexCoords = vec2(dot(UVRows.xy, vTexCoords), dot(UVRows.zw, vTexCoords)) + GetDiffuseOffset(DrawID).xy;
+#endif
 
   // Texture UV Lightmap to fragment
 #if OPT_HasLightMap

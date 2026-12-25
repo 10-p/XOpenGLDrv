@@ -42,11 +42,13 @@ static FORCEINLINE glm::int32 PackNormal_1010102(const FVector& N)
 }
 
 static void BufferVert(UXOpenGLRenderDevice::DrawGouraudVertex* Vert, UXOpenGLRenderDevice::DrawGouraudNormal* NormOut,
-                        FTransTexture* P, glm::uint DrawID, bool bWriteNormal)
+                        FTransTexture* P, glm::uint DrawID, bool bWriteNormal, FTextureInfo* Transformed = nullptr)
 {
 	Vert->Coords		= glm::vec3(P->Point.X, P->Point.Y, P->Point.Z);
 	Vert->DrawID		= DrawID;
 	Vert->TexCoords     = glm::vec2(P->U, P->V);
+	if (Transformed)
+		XOGL_TRANSFORM_TEXELS(*Transformed, Vert->TexCoords.x, Vert->TexCoords.y);
 	Vert->LightColor	= glm::vec4(P->Light.X, P->Light.Y, P->Light.Z, P->Light.W);
 	Vert->FogColor		= glm::vec4(P->Fog.X, P->Fog.Y, P->Fog.Z, P->Fog.W);
 	if (bWriteNormal)
@@ -69,6 +71,7 @@ struct FGouraudTriWriter
 	UXOpenGLRenderDevice::DrawGouraudNormal* NormOut{};
 	glm::uint DrawID{};
 	bool bWriteNormal{};
+	FTextureInfo* Transformed{}; // the texture, if it changes the coordinates
 	INT Count{};
 
 	explicit FGouraudTriWriter(ProgramType* InShader)
@@ -99,9 +102,9 @@ struct FGouraudTriWriter
 			StartDrawCall();
 		}
 
-		BufferVert(Out++, NormOut++, A, DrawID, bWriteNormal);
-		BufferVert(Out++, NormOut++, B, DrawID, bWriteNormal);
-		BufferVert(Out++, NormOut++, C, DrawID, bWriteNormal);
+		BufferVert(Out++, NormOut++, A, DrawID, bWriteNormal, Transformed);
+		BufferVert(Out++, NormOut++, B, DrawID, bWriteNormal, Transformed);
+		BufferVert(Out++, NormOut++, C, DrawID, bWriteNormal, Transformed);
 		Count += 3;
 	}
 
@@ -416,15 +419,6 @@ void UXOpenGLRenderDevice::DrawGouraudPolygon(FSceneNode* Frame, FTextureInfo& I
 	auto InVertexCount = NumPts - 2;
 	auto OutVertexCount = InVertexCount * 3;
 
-#if ENGINE_VERSION==227
-	if (Info.Modifier)
-	{
-		FLOAT UM = Info.USize, VM = Info.VSize;
-		for (INT i = 0; i < NumPts; ++i)
-			Info.Modifier->TransformPointUV(Pts[i]->U, Pts[i]->V, UM, VM);
-	}
-#endif
-
 	if (!Shader->VertBuffer.CanBuffer(OutVertexCount)) // we check the available capacity of the parameters and draw buffer elsewhere
 	{
 		Shader->Flush(true);
@@ -447,13 +441,14 @@ void UXOpenGLRenderDevice::DrawGouraudPolygon(FSceneNode* Frame, FTextureInfo& I
 	auto NormOut = Shader->NormalsBuffer.GetCurrentElementPtr();
 	const auto DrawID = Shader->ParametersBuffer.CurrentAbsolutePosition();
 	const bool bWriteNormal = Shader->bNeedNormalsThisPass;
+	FTextureInfo* Transformed = XOGL_UV_TRANSFORMED(Info) ? &Info : nullptr;
 
 	// Unfan and buffer
 	for (INT i = 0; i < InVertexCount; i++)
 	{
-		BufferVert(Out++, NormOut++, Pts[0    ], DrawID, bWriteNormal);
-		BufferVert(Out++, NormOut++, Pts[i + 1], DrawID, bWriteNormal);
-		BufferVert(Out++, NormOut++, Pts[i + 2], DrawID, bWriteNormal);
+		BufferVert(Out++, NormOut++, Pts[0    ], DrawID, bWriteNormal, Transformed);
+		BufferVert(Out++, NormOut++, Pts[i + 1], DrawID, bWriteNormal, Transformed);
+		BufferVert(Out++, NormOut++, Pts[i + 2], DrawID, bWriteNormal, Transformed);
 	}
 
 	Batch->DrawBuffer.EndDrawCall(OutVertexCount);
@@ -564,6 +559,15 @@ void UXOpenGLRenderDevice::DrawGouraudPolyList(FSceneNode* Frame, FTextureInfo& 
 	if (NoDrawGouraudList)
 		return;
 
+#ifdef XOGL_LIST_NEEDS_CLIPPING
+	// The engine clips to the planes that the hardware does not know.
+	if (XOGL_LIST_NEEDS_CLIPPING(Frame))
+	{
+		URenderDevice::DrawGouraudPolyList(Frame, Info, Pts, NumPts, PolyFlags, Span);
+		return;
+	}
+#endif
+
 	// Shaders[Gouraud_Prog] is always constructed as exactly DrawGouraudProgram (ShaderProgram.cpp,
 	// InitShaders) -- static_cast is safe and avoids a per-draw RTTI lookup.
 	auto Shader = static_cast<DrawGouraudProgram*>(Shaders[Gouraud_Prog]);
@@ -574,18 +578,10 @@ void UXOpenGLRenderDevice::DrawGouraudPolyList(FSceneNode* Frame, FTextureInfo& 
 	if (NumPts < 3 /*|| Frame->Recursion > MAX_FRAME_RECURSION*/) //reject invalid.
 		return;
 
-#if ENGINE_VERSION==227
-	if (Info.Modifier)
-	{
-		FLOAT UM = Info.USize, VM = Info.VSize;
-		for (INT i = 0; i < NumPts; ++i)
-			Info.Modifier->TransformPointUV(Pts[i].U, Pts[i].V, UM, VM);
-	}
-#endif
-
 	DWORD DrawFlags = PrepareGouraudCall(Frame, Info, PolyFlags);
 
 	FGouraudTriWriter Writer(Shader);
+	Writer.Transformed = XOGL_UV_TRANSFORMED(Info) ? &Info : nullptr;
 	Writer.Begin();
 	for (INT i = 0; i + 2 < NumPts; i += 3)
 		Writer.Write(&Pts[i], &Pts[i + 1], &Pts[i + 2]);
@@ -690,7 +686,7 @@ void UXOpenGLRenderDevice::DrawGouraudTriangles(const FSceneNode* Frame, const F
 }
 #endif
 
-#if ENGINE_VERSION==227
+#if XOGL_HAS_FOGSURF
 void UXOpenGLRenderDevice::PreDrawGouraud(FSceneNode* Frame, FFogSurf& FogSurf)
 {
 	guard(UXOpenGLRenderDevice::PreDrawGouraud);

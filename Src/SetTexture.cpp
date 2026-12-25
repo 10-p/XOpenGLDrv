@@ -80,7 +80,7 @@ UXOpenGLRenderDevice::GetCachedTextureInfo
 
 		if (Result)
 		{
-#if ENGINE_VERSION==227
+#if XOGL_HAS_RENDERTAG
 			IsTextureDataStale = Info.RenderTag != Result->RealtimeChangeCount;
 #elif UNREAL_TOURNAMENT_OLDUNREAL
 			IsTextureDataStale = Info.Texture->RealtimeChangeCount != Result->RealtimeChangeCount;
@@ -90,7 +90,7 @@ UXOpenGLRenderDevice::GetCachedTextureInfo
 
 			if (ShouldResetStaleState)
 			{
-#if ENGINE_VERSION==227
+#if XOGL_HAS_RENDERTAG
 				Result->RealtimeChangeCount = Info.RenderTag;
 #elif UNREAL_TOURNAMENT_OLDUNREAL
 				Result->RealtimeChangeCount = Info.Texture->RealtimeChangeCount;

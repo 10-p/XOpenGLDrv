@@ -201,13 +201,11 @@ void UXOpenGLRenderDevice::DrawTile(FSceneNode* Frame, FTextureInfo& Info, FLOAT
 		Out[5].DrawID = DrawID;
 		Out[5].TexCoords = glm::vec2((U)*TexInfo.UMult, (V + VL) * TexInfo.VMult);
 
-#if ENGINE_VERSION==227
-		if (Info.Modifier)
+		if (XOGL_UV_TRANSFORMED(Info))
 		{
 			for (INT i = 0; i < 6; ++i)
-				Info.Modifier->TransformPoint(Out[i].TexCoords.x, Out[i].TexCoords.y);
+				XOGL_TRANSFORM_UV(Info, Out[i].TexCoords.x, Out[i].TexCoords.y);
 		}
-#endif
 
 		ShaderES->VertBuffer.Advance(6);
 		ShaderES->DrawBuffer.EndDrawCall(6);

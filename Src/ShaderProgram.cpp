@@ -85,6 +85,11 @@ precision highp int;
 #endif
 	Out << "#define ENGINE_VERSION " << ENGINE_VERSION << END_LINE;	
 	Out << "#define MAX_LIGHTS " << GL->LightSlots << END_LINE;	
+#ifdef XOGL_UV_MATRIX
+	Out << "#define HAS_UV_MATRIX 1" END_LINE;
+#else
+	Out << "#define HAS_UV_MATRIX 0" END_LINE;
+#endif
 
 	// Editor rendering modes
 	Out << "#define REN_None " << REN_None << "u" << END_LINE;
@@ -628,7 +633,13 @@ void UXOpenGLRenderDevice::InitShaders()
 	Shaders[No_Prog]				= new NoProgram(TEXT("No"), this);
 	Shaders[Simple_Triangle_Prog]	= new DrawSimpleTriangleProgram(TEXT("DrawSimpleTriangle"), this);
 	Shaders[Simple_Line_Prog]		= new DrawSimpleLineProgram(TEXT("DrawSimpleLine"), this);
-	Shaders[Tile_Prog]				= (OpenGLVersion == GL_Core && UsingGeometryShaders)
+	// The core program makes a tile's corners in its geometry shader, from coordinates that have no room for a matrix.
+#ifdef XOGL_UV_MATRIX
+	constexpr bool CoreTiles		= false;
+#else
+	constexpr bool CoreTiles		= true;
+#endif
+	Shaders[Tile_Prog]				= (CoreTiles && OpenGLVersion == GL_Core && UsingGeometryShaders)
 		? static_cast<ShaderProgram*>(new DrawTileCoreProgram(TEXT("DrawTile"), this))
 		: static_cast<ShaderProgram*>(new DrawTileESProgram(TEXT("DrawTile"), this));
 	Shaders[PostProcess_Prog]		= new PostProcessProgram(TEXT("PostProcess"), this);
@@ -1159,7 +1170,7 @@ void UXOpenGLRenderDevice::ShaderCompilationOptions::SetOptionsForRendererConfig
 		SetOption(OPT_DetailTextures);
 	if (RenDev->MacroTextures)
 		SetOption(OPT_MacroTextures);
-#if UNREAL_OLDUNREAL
+#if XOGL_HAS_SURFACE_LAYERS
 	if (RenDev->EnvironmentMaps)
 		SetOption(OPT_EnvironmentMaps);
 	if (RenDev->BumpMaps)

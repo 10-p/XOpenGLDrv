@@ -253,6 +253,7 @@ static inline FString FTextureFormatString(INT Format)
 
 // v400 has no ERenderZTest (a UT469 addition). SetZTestMode() is compiled but never called by the
 // v400 engine; provide the enum so it builds.
+#ifndef ZTEST_Less
 enum ERenderZTest
 {
 	ZTEST_Less,
@@ -263,6 +264,7 @@ enum ERenderZTest
 	ZTEST_NotEqual,
 	ZTEST_Always
 };
+#endif
 #endif
 
 #ifndef REN_WalkableSurfs
@@ -2705,7 +2707,7 @@ class UXOpenGLRenderDevice : public URenderDevice
 	// game that shares this codebase at that engine version, dead in this build. BumpMapInfo is
 	// different: its C++ writer is NOT version-gated (DrawComplex.cpp's SetTextureHelper call for
 	// BumpMapIndex runs whenever a texture has a real bump map, in every engine version), but its
-	// GLSL reader is only live under #if UNREAL_OLDUNREAL (ShaderProgram.cpp's
+	// GLSL reader is only live under #if XOGL_HAS_SURFACE_LAYERS (ShaderProgram.cpp's
 	// SetOptionsForRendererConfig), so it's gated on that macro instead. Version-gating instead of
 	// deleting keeps this struct byte-identical to before for the sibling (304 bytes either way)
 	// while shrinking it for this build (240 bytes).
@@ -2721,7 +2723,7 @@ class UXOpenGLRenderDevice : public URenderDevice
 #endif
 		glm::vec4 DiffuseInfo;
 		glm::vec4 MacroInfo;
-#if UNREAL_OLDUNREAL
+#if XOGL_HAS_SURFACE_LAYERS
 		glm::vec4 BumpMapInfo;
 #endif
 #if ENGINE_VERSION==227
@@ -2731,6 +2733,10 @@ class UXOpenGLRenderDevice : public URenderDevice
 		glm::vec4 YAxis;
 		glm::vec4 ZAxis;
 		glm::vec4 DrawColor;
+#ifdef XOGL_UV_MATRIX
+		glm::vec4 DiffuseMatrix;
+		glm::vec4 DiffuseOffset;
+#endif
 #if ENGINE_VERSION==227
 		glm::uint64 TexHandles[8]; // needs indices 0-7 (Environment/Height live for the sibling), mirrored as 4 uvec4s
 #else
@@ -2742,7 +2748,9 @@ class UXOpenGLRenderDevice : public URenderDevice
 		glm::uint32 Dummy2;
 	};
 	static const ShaderProgram::DrawCallParameterInfo DrawComplexParametersInfo[];
-#if ENGINE_VERSION==227
+#ifdef XOGL_UV_MATRIX
+	static_assert(sizeof(DrawComplexParameters) % 16 == 0, "Invalid complex drawcall parameters size");
+#elif ENGINE_VERSION==227
 	static_assert(sizeof(DrawComplexParameters) == 304, "Invalid complex drawcall parameters size");
 #else
 	static_assert(sizeof(DrawComplexParameters) == 240, "Invalid complex drawcall parameters size");
@@ -2968,12 +2976,17 @@ class UXOpenGLRenderDevice : public URenderDevice
 	//
 	// Unreal 227 URenderDevice interface
 	//
-#if UNREAL_OLDUNREAL
+#if XOGL_HAS_FOGSURF
 	void  PreDrawGouraud(FSceneNode* Frame, FFogSurf& FogSurf);
 	void  PostDrawGouraud(FSceneNode* Frame, FFogSurf& FogSurf);
+#endif
+#if UNREAL_OLDUNREAL
 	void  DrawPass(FSceneNode* Frame, INT Pass);
 #endif
-#if UNREAL_OLDUNREAL || UNREAL_TOURNAMENT_OLDUNREAL
+#ifdef XOGL_ENGINE_METHODS
+	XOGL_ENGINE_METHODS
+#endif
+#if UNREAL_OLDUNREAL || UNREAL_TOURNAMENT_OLDUNREAL || defined(XOGL_LIST_NEEDS_CLIPPING)
 	void  DrawGouraudPolyList(FSceneNode* Frame, FTextureInfo& Info, FTransTexture* Pts, INT NumPts, DWORD PolyFlags, FSpanBuffer* Span = NULL);
 #endif
 	BYTE  PushClipPlane(const FPlane& Plane);
@@ -3072,7 +3085,7 @@ class UXOpenGLRenderDevice : public URenderDevice
 	// actually sample texture unit @Multi. Use this before rebinding a texture unit. Changing a
 	// texture's contents can affect draws regardless of unit, so that still needs FlushBatchedPrograms.
 	void  FlushProgramsUsingTextureUnit(INT Multi);
-#if UNREAL_OLDUNREAL
+#if XOGL_HAS_FOGSURF
 	void  SetDistanceFog(FFogSurf& Surf);
 #endif
 	void  ResetDistanceFog();

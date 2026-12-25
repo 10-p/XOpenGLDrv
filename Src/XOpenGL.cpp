@@ -462,6 +462,9 @@ UBOOL UXOpenGLRenderDevice::Init(UViewport* InViewport, INT NewX, INT NewY, INT 
 	SupportsDistanceFog = 1;
 	SupportsLazyTextures = 0;
 	PrefersDeferredLoad = 0;
+#ifdef XOGL_ENGINE_FLAGS
+	XOGL_ENGINE_FLAGS;
+#endif
 #if UNREAL_OLDUNREAL
 	SupportsHDLightmaps = UseEnhancedLightmaps;
 	UnsupportHDLightFlags = 0;
@@ -1702,7 +1705,7 @@ void UXOpenGLRenderDevice::SetSceneNode(FSceneNode* Frame)
 		SetOrthoProjection(Frame);
 	else if (StoredFovAngle != Viewport->Actor->FovAngle || StoredFX != Frame->FX || StoredFY != Frame->FY || GIsEditor || StoredbNearZ)
 		SetProjection(Frame, 0);
-#if UNREAL_OLDUNREAL
+#if XOGL_HAS_SURFACE_LAYERS
 	else if (BumpMaps) // stijn: TODO: We need this to prevent lights from jumping around. This indicates there's some problem in Render!
 		UpdateCoords(Frame);
 #endif
@@ -1759,7 +1762,7 @@ void UXOpenGLRenderDevice::SetSceneNode(FSceneNode* Frame)
 		if (!Actor->bStatic && Actor->bMovable && !HWLighting)
 			continue;
 
-#if (ENGINE_VERSION>=430 && ENGINE_VERSION<1100) || XOGL_UE1_V400 // v400 has the UT99 light fields (FPlane.X/Y/Z, Region.ZoneNumber)
+#if !XOGL_HAS_NORMAL_LIGHTS
 		LightList.AddItem(Actor);
 #else
 		if (Actor->NormalLightRadius) //for normal mapping only add lights with normallightradius set. Needs performance tests if not.
@@ -1776,15 +1779,11 @@ void UXOpenGLRenderDevice::SetSceneNode(FSceneNode* Frame)
 
 		FPlane RGBColor = FGetHSV(Actor->LightHue, Actor->LightSaturation, Actor->LightBrightness);
 
-#if (ENGINE_VERSION>=430 && ENGINE_VERSION<1100) || XOGL_UE1_V400 // v400 has the UT99 light fields (FPlane.X/Y/Z, Region.ZoneNumber)
 		LightData->LightData1[i] = glm::vec4(RGBColor.X, RGBColor.Y, RGBColor.Z, Actor->LightCone);
-#else
-		LightData->LightData1[i] = glm::vec4(RGBColor.R, RGBColor.G, RGBColor.B, Actor->LightCone);
-#endif
 		LightData->LightData2[i] = glm::vec4(Actor->LightEffect, Actor->LightPeriod, Actor->LightPhase, Actor->LightRadius);
 		LightData->LightData3[i] = glm::vec4(Actor->LightType, Actor->VolumeBrightness, Actor->VolumeFog, Actor->VolumeRadius);
 		
-#if (ENGINE_VERSION>=430 && ENGINE_VERSION<1100) || XOGL_UE1_V400 // v400 has the UT99 light fields (FPlane.X/Y/Z, Region.ZoneNumber)
+#if !XOGL_HAS_NORMAL_LIGHTS
 		LightData->LightData4[i] = glm::vec4(Actor->WorldLightRadius(), NumLights, (GLfloat)Actor->Region.ZoneNumber, (GLfloat)(Frame->Viewport->Actor ? Frame->Viewport->Actor->Region.ZoneNumber : 0.f));
 		LightData->LightData5[i] = glm::vec4(Actor->LightRadius * 10, 1.0, 0.0, 0.0);
 #else
@@ -2797,7 +2796,7 @@ void UXOpenGLRenderDevice::FlushProgramsUsingTextureUnit(INT Multi)
 		Shaders[ActiveProgram]->Flush(false);
 }
 
-#if ENGINE_VERSION==227
+#if XOGL_HAS_FOGSURF
 void UXOpenGLRenderDevice::SetDistanceFog(FFogSurf& Surf)
 {
 	// Stop batching
