@@ -656,7 +656,7 @@ void main(void)
       if (NormalLightRadius == 0.0)
         NormalLightRadius = LightData2[i].w * 64.0;
 
-      bool bSunlight = bool(uint(LightData2[i].x == LE_Sunlight));
+      bool bSunlight = bool(uint(LightData2[i].x) == LE_Sunlight);
 
       vec3 InLightPos = ((LightPos[i].xyz - FrameCoords[0].xyz) * InFrameCoords); // Frame->Coords.
       float dist = distance(vCoords, InLightPos);
